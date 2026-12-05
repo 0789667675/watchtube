@@ -86,6 +86,10 @@ test('ContentPage integrates upload editor, draft editing, and auto-refresh on c
 
   // Video list fetch and refresh
   assert.match(source, /\/api\/v1\/videos\/mine/);
+  assert.match(source, /pagination\.hasMore/);
+  assert.match(source, /selectedStatus/);
+  assert.match(source, /Search video titles/);
+  assert.match(source, /limit: '20'/);
   assert.match(source, /onUploaded=\{refreshVideos\}/);
 
   // Upload modal triggers
@@ -101,6 +105,8 @@ test('ContentPage integrates upload editor, draft editing, and auto-refresh on c
 test('Financial Privacy is strictly preserved across all Creator Studio pages', async () => {
   const monetizationSource = await readFile(monetizationPageUrl, 'utf8');
   const dashboardSource = await readFile(dashboardPageUrl, 'utf8');
+
+  assert.doesNotMatch(monetizationSource, /CreatorStudioWallet|Wallets|Transactions|Statements|Earnings breakdown|Escrow|Withdrawals/);
 
   // No internal revenue split (e.g. 50/50), provider fee/tax discussions, or unverified earnings
   assert.doesNotMatch(monetizationSource, /50\/50/i);
@@ -125,4 +131,13 @@ test('videoUploadWorkflow enforces asset limits for standard videos, Shorts, and
   assert.match(source, /MIN_THUMBNAIL_HEIGHT = 180/);
   assert.match(source, /MIN_SHORT_THUMBNAIL_WIDTH = 180/);
   assert.match(source, /MIN_SHORT_THUMBNAIL_HEIGHT = 320/);
+});
+
+test('UploadModal awaits custom thumbnail upload before verifying video upload and mirrors thumbnail validation errors', async () => {
+  const source = await readFile(uploadModalUrl, 'utf8');
+
+  assert.match(source, /let thumbnailUploadPromise: Promise<void> = Promise\.resolve\(\)/);
+  assert.match(source, /await thumbnailUploadPromise;\s*await workflowDependencies\.verify\(id\)/);
+  assert.match(source, /setThumbnailError\(fileError\)/);
+  assert.match(source, /setThumbnailError\(dimensionError\)/);
 });

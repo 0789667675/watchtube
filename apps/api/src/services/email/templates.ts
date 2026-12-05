@@ -58,12 +58,15 @@ export function renderPaymentReceivedEmail(params: {
   amountRwf: string;
   provider: string;
   transactionId: string;
+  currency?: string;
+  formattedAmount?: string;
 }): EmailMessage {
-  const subject = `[WatchTube] Payment Received: ${params.amountRwf} RWF for ${params.channelName}`;
+  const displayAmount = params.formattedAmount || `${params.amountRwf} ${params.currency || 'RWF'}`;
+  const subject = `[WatchTube] Payment Received: ${displayAmount} for ${params.channelName}`;
   const text = [
     `Hello,`,
     ``,
-    `Great news! A payment of ${params.amountRwf} RWF has been successfully received for "${params.channelName}".`,
+    `Great news! A payment of ${displayAmount} has been successfully received for "${params.channelName}".`,
     `Provider: ${params.provider}`,
     `Transaction ID: ${params.transactionId}`,
     ``,
@@ -79,7 +82,7 @@ export function renderPaymentReceivedEmail(params: {
       <p>Hello,</p>
       <p>A payment has been successfully credited to <strong>${params.channelName}</strong>:</p>
       <div style="background-color: #f0fdf4; border: 1px solid #bbf7d0; padding: 16px; border-radius: 8px; margin: 16px 0;">
-        <h3 style="margin: 0; color: #15803d; font-size: 24px;">+${params.amountRwf} RWF</h3>
+        <h3 style="margin: 0; color: #15803d; font-size: 24px;">+${displayAmount}</h3>
         <p style="margin: 8px 0 0; color: #4b5563; font-size: 14px;">Provider: ${params.provider} | Reference: ${params.transactionId}</p>
       </div>
       <p>View your updated balance in Creator Studio Wallet.</p>
@@ -105,12 +108,15 @@ export function renderWithdrawalRequestedEmail(params: {
   provider: string;
   maskedPhone: string;
   payoutId: string;
+  currency?: string;
+  formattedAmount?: string;
 }): EmailMessage {
-  const subject = `[WatchTube] Withdrawal Requested: ${params.amountRwf} RWF`;
+  const displayAmount = params.formattedAmount || `${params.amountRwf} ${params.currency || 'RWF'}`;
+  const subject = `[WatchTube] Withdrawal Requested: ${displayAmount}`;
   const text = [
     `Hello,`,
     ``,
-    `A withdrawal of ${params.amountRwf} RWF from channel "${params.channelName}" has been initiated.`,
+    `A withdrawal of ${displayAmount} from channel "${params.channelName}" has been initiated.`,
     `Destination: ${params.provider} (${params.maskedPhone})`,
     `Payout ID: ${params.payoutId}`,
     ``,
@@ -128,7 +134,7 @@ export function renderWithdrawalRequestedEmail(params: {
       <p>Hello,</p>
       <p>We received a withdrawal request for <strong>${params.channelName}</strong>:</p>
       <div style="background-color: #f8fafc; border: 1px solid #e2e8f0; padding: 16px; border-radius: 8px; margin: 16px 0;">
-        <p style="margin: 0; font-size: 18px; font-weight: bold; color: #0f172a;">${params.amountRwf} RWF</p>
+        <p style="margin: 0; font-size: 18px; font-weight: bold; color: #0f172a;">${displayAmount}</p>
         <p style="margin: 4px 0; color: #475569;">Destination: ${params.provider} — ${params.maskedPhone}</p>
         <p style="margin: 4px 0 0; font-size: 12px; color: #94a3b8;">Payout ID: ${params.payoutId}</p>
       </div>
@@ -155,12 +161,15 @@ export function renderWithdrawalDispatchedEmail(params: {
   provider: string;
   maskedPhone: string;
   providerReference: string;
+  currency?: string;
+  formattedAmount?: string;
 }): EmailMessage {
-  const subject = `[WatchTube] Withdrawal Dispatched: ${params.amountRwf} RWF to ${params.maskedPhone}`;
+  const displayAmount = params.formattedAmount || `${params.amountRwf} ${params.currency || 'RWF'}`;
+  const subject = `[WatchTube] Withdrawal Dispatched: ${displayAmount} to ${params.maskedPhone}`;
   const text = [
     `Hello,`,
     ``,
-    `Your withdrawal of ${params.amountRwf} RWF for channel "${params.channelName}" has been successfully dispatched!`,
+    `Your withdrawal of ${displayAmount} for channel "${params.channelName}" has been successfully dispatched!`,
     `Provider: ${params.provider}`,
     `Phone: ${params.maskedPhone}`,
     `Provider Reference: ${params.providerReference}`,
@@ -177,7 +186,7 @@ export function renderWithdrawalDispatchedEmail(params: {
       <p>Hello,</p>
       <p>Your withdrawal has been successfully transferred to your mobile money account:</p>
       <div style="background-color: #f0fdf4; border: 1px solid #bbf7d0; padding: 16px; border-radius: 8px; margin: 16px 0;">
-        <h3 style="margin: 0; color: #15803d; font-size: 20px;">${params.amountRwf} RWF</h3>
+        <h3 style="margin: 0; color: #15803d; font-size: 20px;">${displayAmount}</h3>
         <p style="margin: 4px 0; color: #4b5563;">To: ${params.provider} (${params.maskedPhone})</p>
         <p style="margin: 4px 0 0; font-size: 12px; color: #6b7280;">Provider Ref: ${params.providerReference}</p>
       </div>
@@ -203,12 +212,15 @@ export function renderWithdrawalFailedEmail(params: {
   provider: string;
   maskedPhone: string;
   reason: string;
+  currency?: string;
+  formattedAmount?: string;
 }): EmailMessage {
-  const subject = `[WatchTube] Withdrawal Failed: ${params.amountRwf} RWF refunded to wallet`;
+  const displayAmount = params.formattedAmount || `${params.amountRwf} ${params.currency || 'RWF'}`;
+  const subject = `[WatchTube] Withdrawal Failed: ${displayAmount} refunded to wallet`;
   const text = [
     `Hello,`,
     ``,
-    `Your withdrawal of ${params.amountRwf} RWF for "${params.channelName}" could not be completed by ${params.provider}.`,
+    `Your withdrawal of ${displayAmount} for "${params.channelName}" could not be completed by ${params.provider}.`,
     `Reason: ${params.reason}`,
     ``,
     `The reserved funds have been safely restored to your available wallet balance. No funds were lost.`,
@@ -222,7 +234,7 @@ export function renderWithdrawalFailedEmail(params: {
     <div style="font-family: sans-serif; max-width: 600px; margin: 0 auto; color: #1e293b;">
       <h2 style="color: #dc2626;">Withdrawal Could Not Be Completed</h2>
       <p>Hello,</p>
-      <p>Your payout of <strong>${params.amountRwf} RWF</strong> failed at the provider network:</p>
+      <p>Your payout of <strong>${displayAmount}</strong> failed at the provider network:</p>
       <div style="background-color: #fef2f2; border: 1px solid #fecaca; padding: 16px; border-radius: 8px; margin: 16px 0;">
         <p style="margin: 0; font-weight: bold; color: #991b1b;">Reason: ${params.reason}</p>
         <p style="margin: 8px 0 0; color: #4b5563;">All reserved funds have been automatically restored to your available balance.</p>

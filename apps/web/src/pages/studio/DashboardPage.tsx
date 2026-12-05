@@ -25,9 +25,11 @@ function defaultDateRange() {
 export function DashboardPage() {
   const { profile } = useOutletContext<StudioOutletContext>();
   const [initialRange] = useState(defaultDateRange);
-  const [selectedChannelId, setSelectedChannelId] = useState(profile.channels[0]?.id ?? '');
+  const [selectedChannelId] = useState(profile.channels[0]?.id ?? '');
   const [dateFrom, setDateFrom] = useState(initialRange.from);
   const [dateTo, setDateTo] = useState(initialRange.to);
+  const [appliedFrom, setAppliedFrom] = useState(initialRange.from);
+  const [appliedTo, setAppliedTo] = useState(initialRange.to);
   const [today] = useState(() => localDateInput(new Date()));
   const [analytics, setAnalytics] = useState<StudioAnalytics | null>(null);
   const [analyticsState, setAnalyticsState] = useState<AnalyticsState>('loading');
@@ -44,7 +46,7 @@ export function DashboardPage() {
     const controller = new AbortController();
     apiClient.get<unknown>('/api/v1/studio/analytics', {
       signal: controller.signal,
-      params: { channelId: activeChannelId, from: dateFrom, to: dateTo },
+      params: { channelId: activeChannelId, from: appliedFrom, to: appliedTo },
     })
       .then(({ data }) => {
         if (controller.signal.aborted) return;
@@ -70,7 +72,7 @@ export function DashboardPage() {
       });
 
     return () => controller.abort();
-  }, [activeChannelId, dateFrom, dateTo, refreshKey]);
+  }, [activeChannelId, appliedFrom, appliedTo, refreshKey]);
 
   if (profile.channels.length === 0 || analyticsState === 'no-channel') {
     return (
@@ -128,39 +130,19 @@ export function DashboardPage() {
           event.preventDefault();
           setAnalyticsState('loading');
           setAnalyticsError('');
+          setAppliedFrom(dateFrom);
+          setAppliedTo(dateTo);
           setRefreshKey((current) => current + 1);
         }}
       >
-        {profile.channels.length > 1 && (
-          <label className="min-w-52 flex-1 text-sm font-medium">
-            Channel
-            <select
-              value={selectedChannelId}
-              onChange={(event) => {
-                setAnalyticsState('loading');
-                setAnalyticsError('');
-                setSelectedChannelId(event.target.value);
-              }}
-              className="mt-1 w-full rounded-control border border-border bg-canvas-light px-3 py-2 dark:bg-canvas-obsidian"
-            >
-              {profile.channels.map((channel) => (
-                <option key={channel.id} value={channel.id}>{channel.name} ({channel.handle})</option>
-              ))}
-            </select>
-          </label>
-        )}
-        {profile.channels.length === 1 && <p className="mr-auto text-sm font-semibold">{selectedChannel?.name}</p>}
+        {selectedChannel && <p className="mr-auto text-sm font-semibold">{selectedChannel.name}</p>}
         <label className="text-sm font-medium">
           From
           <input
             type="date"
             value={dateFrom}
             max={dateTo}
-            onChange={(event) => {
-              setAnalyticsState('loading');
-              setAnalyticsError('');
-              setDateFrom(event.target.value);
-            }}
+            onChange={(event) => setDateFrom(event.target.value)}
             required
             className="mt-1 block rounded-control border border-border bg-canvas-light px-3 py-2 dark:bg-canvas-obsidian"
           />
@@ -172,11 +154,7 @@ export function DashboardPage() {
             value={dateTo}
             min={dateFrom}
             max={today}
-            onChange={(event) => {
-              setAnalyticsState('loading');
-              setAnalyticsError('');
-              setDateTo(event.target.value);
-            }}
+            onChange={(event) => setDateTo(event.target.value)}
             required
             className="mt-1 block rounded-control border border-border bg-canvas-light px-3 py-2 dark:bg-canvas-obsidian"
           />

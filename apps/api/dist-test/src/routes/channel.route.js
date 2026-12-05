@@ -49,7 +49,7 @@ function createChannelRouter(dependencies) {
         }
         try {
             if (typeof dependencies.repository.hasUserChannel === 'function' && await dependencies.repository.hasUserChannel(userId)) {
-                res.status(409).json({ error: 'Each account may only have one channel.' });
+                res.status(409).json({ code: 'ONE_CHANNEL_PER_ACCOUNT', error: 'Each account may only have one channel.' });
                 return;
             }
             if (await dependencies.repository.handleExists(parsed.data.handle)) {
@@ -67,7 +67,7 @@ function createChannelRouter(dependencies) {
                 const metaTarget = error?.meta?.target;
                 if ((Array.isArray(metaTarget) && metaTarget.includes('userId')) ||
                     (typeof metaTarget === 'string' && metaTarget.includes('userId'))) {
-                    res.status(409).json({ error: 'Each account may only have one channel.' });
+                    res.status(409).json({ code: 'ONE_CHANNEL_PER_ACCOUNT', error: 'Each account may only have one channel.' });
                     return;
                 }
                 res.status(409).json({ error: 'Handle already in use.' });
@@ -135,14 +135,36 @@ function createChannelRouter(dependencies) {
         }
     });
     router.get('/:handle', async (req, res) => {
-        const handle = req.params.handle;
+        const rawHandle = typeof req.params.handle === 'string' ? req.params.handle.trim() : '';
+        const handle = rawHandle.startsWith('@') ? rawHandle : `@${rawHandle}`;
+        if (handle.length < 2) {
+            res.status(404).json({ error: 'Channel not found' });
+            return;
+        }
+        const pagination = zod_1.z.object({
+            page: zod_1.z.coerce.number().int().min(1).max(1000).default(1),
+            limit: zod_1.z.coerce.number().int().min(1).max(50).default(12),
+        }).safeParse(req.query);
+        if (!pagination.success) {
+            res.status(400).json({ error: 'Invalid pagination parameters' });
+            return;
+        }
+        const { page, limit } = pagination.data;
         try {
-            const channel = await dependencies.repository.findPublicChannel(handle);
+            const channel = await dependencies.repository.findPublicChannel(handle, page, limit);
             if (!channel) {
                 res.status(404).json({ error: 'Channel not found' });
                 return;
             }
-            res.status(200).json(channel);
+            if (typeof channel !== 'object' || !('videos' in channel) || !Array.isArray(channel.videos)) {
+                throw new Error('Public channel repository returned an invalid video list.');
+            }
+            const { videos: matches, ...publicChannel } = channel;
+            res.status(200).json({
+                ...publicChannel,
+                videos: matches.slice(0, limit),
+                pagination: { page, limit, hasMore: matches.length > limit },
+            });
         }
         catch (error) {
             sendInternalError(res, error);

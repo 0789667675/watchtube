@@ -1,57 +1,75 @@
 import React, { useState } from 'react';
 import { apiClient } from '../../../api/apiClient';
-import { Search, ShieldCheck, Lock, AlertCircle } from 'lucide-react';
+import { formatMinorUnits } from '../../../utils/currency';
+import { Search, ShieldCheck, AlertCircle, Shield } from 'lucide-react';
 
 interface CreatorFinancialSummary {
   channelId: string;
   channelName: string;
   handle?: string;
   isMonetized: boolean;
+  designatedWalletCurrency?: string;
   totalSubscribers: number;
   totalVideos: number;
+  availableCurrencies?: string[];
+  balancesByCurrency?: Record<string, {
+    currency: string;
+    availableBalanceCents: string;
+    pendingPayoutCents: string;
+    heldEscrowCents: string;
+    totalEarnedCents: string;
+    totalPaidOutCents: string;
+  }>;
   earnings: {
-    totalEarnedCents: number;
-    pendingPayoutCents: number;
-    paidOutCents: number;
+    totalEarnedCents: number | string;
+    pendingPayoutCents: number | string;
+    paidOutCents: number | string;
+    availableBalanceCents?: number | string;
+    heldEscrowCents?: number | string;
     currency: string;
   };
   subscriptions: {
     activeSubscribers: number;
-    monthlySubscriptionRevenueCents: number;
+    monthlySubscriptionRevenueCents: number | string;
   };
   recentTransactions?: Array<{
     id: string;
     type: string;
-    amountCents: number;
+    amountCents: number | string;
+    currency?: string;
     status: string;
+    referenceId?: string;
     createdAt: string;
   }>;
 }
 
 export const CreatorFinancialLookup: React.FC = () => {
   const [channelIdInput, setChannelIdInput] = useState('');
+  const [selectedCurrency, setSelectedCurrency] = useState<string>('');
   const [summary, setSummary] = useState<CreatorFinancialSummary | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState('');
 
-  const handleLookup = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const id = channelIdInput.trim();
-    if (!id) return;
-
+  const fetchSummary = async (channelId: string, currency?: string) => {
     setIsLoading(true);
     setError('');
-    setSummary(null);
     try {
+      const query = currency ? `?currency=${encodeURIComponent(currency)}` : '';
       const res = await apiClient.get<CreatorFinancialSummary>(
-        `/api/v1/admin/creator-support/channels/${id}/financial-summary`
+        `/api/v1/admin/creator-support/channels/${channelId}/financial-summary${query}`
       );
       setSummary(res.data);
+      setSelectedCurrency(res.data.earnings?.currency || currency || 'USD');
     } catch (err: any) {
+      setSummary(null);
       if (err?.response?.status === 403) {
-        setError('Access denied: You do not have the required permission (finance.creator_support_view) to inspect creator financial data.');
+        setError(
+          'Access denied: Creator wallet balances and financial records are strictly founder-only (SUPER_ADMIN). For creator assistance, use the Creator Support Operational Lookup or escalate to the Founder.',
+        );
       } else if (err?.response?.status === 404) {
         setError('Channel not found or has no financial records.');
+      } else if (err?.response?.status === 400 && err?.response?.data?.error) {
+        setError(err.response.data.error);
       } else {
         setError('Failed to retrieve creator financial summary.');
       }
@@ -60,25 +78,34 @@ export const CreatorFinancialLookup: React.FC = () => {
     }
   };
 
-  const formatCents = (cents: number) => {
-    return (cents / 100).toLocaleString('en-US', {
-      style: 'currency',
-      currency: 'USD',
-    });
+  const handleLookup = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const id = channelIdInput.trim();
+    if (!id) return;
+    setSelectedCurrency('');
+    await fetchSummary(id);
   };
+
+  const handleCurrencySelect = async (curr: string) => {
+    const id = summary?.channelId || channelIdInput.trim();
+    if (!id) return;
+    await fetchSummary(id, curr);
+  };
+
+  const formatAmount = (amount: number | string | undefined, currencyCode?: string) =>
+    formatMinorUnits(amount, currencyCode || summary?.earnings?.currency || 'USD');
 
   return (
     <div className="space-y-6">
       <div>
         <div className="flex items-center gap-2">
-          <h2 className="text-lg font-bold text-text-primary">Creator Financial Support Lookup</h2>
+          <h2 className="text-lg font-bold text-text-primary">Creator Financial Records &amp; Ledger</h2>
           <span className="flex items-center gap-1 rounded-full bg-surface-subtle px-2.5 py-0.5 text-xs font-semibold text-text-secondary border border-border-light dark:border-border-dark">
-            <Lock className="w-3 h-3 text-brand-primary" /> Creator-Scoped Support Only
+            <Shield className="w-3 h-3 text-brand-primary" /> Founder Exclusive
           </span>
         </div>
         <p className="text-sm text-text-muted mt-1">
-          Inspect channel-specific earnings, monetization standing, and pending payouts to resolve creator support inquiries.
-          Platform-wide financial models, aggregate revenue, and operating expenses remain restricted to executive oversight.
+          Inspect channel-specific earnings, wallet balance, pending payouts, and detailed transaction ledger records.
         </p>
       </div>
 
@@ -121,8 +148,34 @@ export const CreatorFinancialLookup: React.FC = () => {
                 <div className="text-xs text-text-muted font-mono">
                   {summary.handle ? `@${summary.handle} • ` : ''}ID: {summary.channelId}
                 </div>
+                {summary.designatedWalletCurrency && (
+                  <div className="text-xs font-semibold text-brand-primary mt-1">
+                    Designated Creator Earnings Currency: {summary.designatedWalletCurrency}
+                    <span className="font-normal text-text-muted ml-1">
+                      (preserved independently of WatchTube treasury FX conversions)
+                    </span>
+                  </div>
+                )}
               </div>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                {summary.availableCurrencies && summary.availableCurrencies.length > 0 && (
+                  <div className="flex items-center gap-1 rounded-control bg-surface-subtle p-1 border border-border-light dark:border-border-dark">
+                    {summary.availableCurrencies.map((curr) => (
+                      <button
+                        key={curr}
+                        type="button"
+                        onClick={() => handleCurrencySelect(curr)}
+                        className={`px-2 py-0.5 rounded text-xs font-semibold transition ${
+                          (selectedCurrency || summary.earnings.currency) === curr
+                            ? 'bg-brand-primary text-white'
+                            : 'text-text-secondary hover:text-text-primary'
+                        }`}
+                      >
+                        {curr}
+                      </button>
+                    ))}
+                  </div>
+                )}
                 <span
                   className={`inline-flex items-center gap-1 rounded-full px-3 py-1 text-xs font-semibold ${
                     summary.isMonetized
@@ -137,29 +190,35 @@ export const CreatorFinancialLookup: React.FC = () => {
             </div>
 
             {/* Metrics */}
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
+            <div className="grid grid-cols-2 sm:grid-cols-5 gap-4">
               <div className="rounded-control bg-surface-subtle p-4">
-                <div className="text-xs font-medium text-text-muted">Total Earned</div>
-                <div className="mt-1 text-lg font-bold text-text-primary">
-                  {formatCents(summary.earnings?.totalEarnedCents ?? 0)}
+                <div className="text-xs font-medium text-text-muted">Available ({summary.earnings?.currency || 'USD'})</div>
+                <div className="mt-1 text-lg font-bold text-emerald-600 dark:text-emerald-400">
+                  {formatAmount(summary.earnings?.availableBalanceCents ?? summary.earnings?.totalEarnedCents ?? 0)}
                 </div>
               </div>
               <div className="rounded-control bg-surface-subtle p-4">
-                <div className="text-xs font-medium text-text-muted">Pending Balance</div>
+                <div className="text-xs font-medium text-text-muted">Total Earned ({summary.earnings?.currency || 'USD'})</div>
+                <div className="mt-1 text-lg font-bold text-text-primary">
+                  {formatAmount(summary.earnings?.totalEarnedCents ?? 0)}
+                </div>
+              </div>
+              <div className="rounded-control bg-surface-subtle p-4">
+                <div className="text-xs font-medium text-text-muted">Pending Payouts ({summary.earnings?.currency || 'USD'})</div>
                 <div className="mt-1 text-lg font-bold text-brand-primary">
-                  {formatCents(summary.earnings?.pendingPayoutCents ?? 0)}
+                  {formatAmount(summary.earnings?.pendingPayoutCents ?? 0)}
                 </div>
               </div>
               <div className="rounded-control bg-surface-subtle p-4">
-                <div className="text-xs font-medium text-text-muted">Disbursed Payouts</div>
-                <div className="mt-1 text-lg font-bold text-text-primary">
-                  {formatCents(summary.earnings?.paidOutCents ?? 0)}
+                <div className="text-xs font-medium text-text-muted">Held Escrow ({summary.earnings?.currency || 'USD'})</div>
+                <div className="mt-1 text-lg font-bold text-amber-600 dark:text-amber-400">
+                  {formatAmount(summary.earnings?.heldEscrowCents ?? 0)}
                 </div>
               </div>
               <div className="rounded-control bg-surface-subtle p-4">
-                <div className="text-xs font-medium text-text-muted">Subscribers</div>
+                <div className="text-xs font-medium text-text-muted">Disbursed Payouts ({summary.earnings?.currency || 'USD'})</div>
                 <div className="mt-1 text-lg font-bold text-text-primary">
-                  {summary.totalSubscribers.toLocaleString()}
+                  {formatAmount(summary.earnings?.paidOutCents ?? 0)}
                 </div>
               </div>
             </div>
@@ -172,7 +231,7 @@ export const CreatorFinancialLookup: React.FC = () => {
                   Active Channel Subscribers: <span className="font-bold text-text-primary">{summary.subscriptions?.activeSubscribers ?? 0}</span>
                 </div>
                 <div>
-                  Estimated Monthly Subscription Run-rate: <span className="font-bold text-text-primary">{formatCents(summary.subscriptions?.monthlySubscriptionRevenueCents ?? 0)}</span>
+                  Estimated Monthly Subscription Run-rate: <span className="font-bold text-text-primary">{formatAmount(summary.subscriptions?.monthlySubscriptionRevenueCents ?? 0)}</span>
                 </div>
               </div>
             </div>
@@ -195,7 +254,7 @@ export const CreatorFinancialLookup: React.FC = () => {
                       {summary.recentTransactions.map((tx) => (
                         <tr key={tx.id}>
                           <td className="py-2 font-medium text-text-primary">{tx.type}</td>
-                          <td className="py-2 font-mono">{formatCents(tx.amountCents)}</td>
+                          <td className="py-2 font-mono">{formatAmount(tx.amountCents, tx.currency)}</td>
                           <td className="py-2">
                             <span className="rounded bg-surface-subtle px-2 py-0.5 text-[11px] font-medium">
                               {tx.status}

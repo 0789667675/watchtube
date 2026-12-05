@@ -469,6 +469,10 @@ export async function suspendAdmin(positionNumber: number, actorId: string, reas
       where: { id: position.userId },
       data: { status: 'SUSPENDED' },
     }),
+    prisma.authSession.updateMany({
+      where: { userId: position.userId, revokedAt: null },
+      data: { revokedAt: new Date() },
+    }),
   ]);
 
   await recordAuditEvent({
@@ -564,6 +568,10 @@ export async function revokeAdminPosition(positionNumber: number, actorId: strin
         role: 'USER',
       },
     }),
+    prisma.authSession.updateMany({
+      where: { userId: previousUser.id, revokedAt: null },
+      data: { revokedAt: new Date() },
+    }),
   ]);
 
   await recordAuditEvent({
@@ -590,6 +598,85 @@ export async function revokeAdminPosition(positionNumber: number, actorId: strin
   });
 
   return { success: true, positionNumber, status: 'VACANT' };
+}
+
+export async function revokeAdminSessions(positionNumber: number, actorId: string) {
+  const position = await prisma.adminPosition.findUnique({
+    where: { positionNumber },
+    include: { user: { select: { id: true, email: true, role: true } } },
+  });
+  if (!position?.userId || !position.user || position.user.role !== 'ADMIN') {
+    throw new Error(`Admin Position ${positionNumber} is not occupied by an ADMIN.`);
+  }
+
+  const result = await prisma.authSession.updateMany({
+    where: { userId: position.userId, revokedAt: null },
+    data: { revokedAt: new Date() },
+  });
+
+  await recordAuditEvent({
+    actorId,
+    actorRole: 'SUPER_ADMIN',
+    action: 'ADMIN_SESSIONS_REVOKED',
+    targetResource: 'ADMIN_POSITION',
+    targetId: String(positionNumber),
+    metadata: {
+      targetUserId: position.userId,
+      targetEmail: position.user.email,
+      revokedSessionCount: result.count,
+    },
+  });
+
+  return { success: true, revokedSessionCount: result.count };
+}
+
+export async function issueAdminPasswordReset(positionNumber: number, actorId: string) {
+  const position = await prisma.adminPosition.findUnique({
+    where: { positionNumber },
+    include: { user: { select: { id: true, email: true, role: true } } },
+  });
+  if (!position?.userId || !position.user || position.user.role !== 'ADMIN') {
+    throw new Error(`Admin Position ${positionNumber} is not occupied by an ADMIN.`);
+  }
+
+  const rawToken = crypto.randomBytes(32).toString('base64url');
+  const tokenHash = hashToken(rawToken);
+  const expiresAt = new Date(Date.now() + 60 * 60 * 1000);
+
+  await prisma.$transaction([
+    prisma.passwordResetToken.updateMany({
+      where: { userId: position.userId, usedAt: null },
+      data: { usedAt: new Date() },
+    }),
+    prisma.passwordResetToken.create({
+      data: {
+        id: crypto.randomUUID(),
+        userId: position.userId,
+        tokenHash,
+        expiresAt,
+      },
+    }),
+  ]);
+
+  await recordAuditEvent({
+    actorId,
+    actorRole: 'SUPER_ADMIN',
+    action: 'ADMIN_PASSWORD_RESET_ISSUED',
+    targetResource: 'ADMIN_POSITION',
+    targetId: String(positionNumber),
+    metadata: {
+      targetUserId: position.userId,
+      targetEmail: position.user.email,
+      expiresAt: expiresAt.toISOString(),
+    },
+  });
+
+  return {
+    success: true,
+    positionNumber,
+    expiresAt: expiresAt.toISOString(),
+    resetToken: rawToken,
+  };
 }
 
 /**

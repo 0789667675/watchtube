@@ -4,14 +4,18 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 };
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.RevenueAttributionService = exports.PrismaRevenueAttributionRepository = exports.AttributionValidationError = exports.AttributionPolicyError = void 0;
+exports.assertValidAllocationPolicy = assertValidAllocationPolicy;
 exports.validateProviderRevenueReportLine = validateProviderRevenueReportLine;
 exports.computeRevenueAllocation = computeRevenueAllocation;
 const node_crypto_1 = __importDefault(require("node:crypto"));
 const database_1 = require("@watchtube/database");
 const ledger_service_1 = require("../finance/ledger.service");
+const currencies_1 = require("../finance/currencies");
+const prismaProviderSettlementStore_1 = require("./prismaProviderSettlementStore");
 const financialEvents_1 = require("../finance/financialEvents");
 const shortsMonetization_1 = require("../shortsMonetization");
 const audit_service_1 = require("../audit.service");
+const schemaCapabilities_1 = require("../finance/schemaCapabilities");
 class AttributionPolicyError extends Error {
     code;
     statusCode;
@@ -34,6 +38,21 @@ class AttributionValidationError extends Error {
     }
 }
 exports.AttributionValidationError = AttributionValidationError;
+const TEST_ONLY_POLICY_PATTERN = /^(TEST|PHASE6C)/i;
+const TEST_ONLY_APPROVER_PATTERN = /(harness|test-fixture|integration-test)/i;
+function assertValidAllocationPolicy(policy) {
+    if (!policy
+        || !Number.isInteger(policy.creatorShareBasisPoints)
+        || policy.creatorShareBasisPoints < 0
+        || policy.creatorShareBasisPoints > 10_000) {
+        throw new AttributionPolicyError('Revenue allocation policy is not configured with an approved creatorShareBasisPoints (0..10000).');
+    }
+    if (process.env.NODE_ENV === 'production'
+        && ((policy.policyVersion && TEST_ONLY_POLICY_PATTERN.test(policy.policyVersion.trim()))
+            || (policy.approvedBy && TEST_ONLY_APPROVER_PATTERN.test(policy.approvedBy.trim())))) {
+        throw new AttributionPolicyError('Test-only revenue allocation policies are strictly forbidden in production.', 'TEST_POLICY_FORBIDDEN_IN_PRODUCTION', 501);
+    }
+}
 const VALID_TELEMETRY_PROOF_TYPES = new Set([
     'AD_SERVED',
     'AD_IMPRESSION',
@@ -63,8 +82,12 @@ function validateProviderRevenueReportLine(input) {
     if (typeof input.channelId !== 'string' || !input.channelId.trim()) {
         throw new AttributionValidationError('channelId is required.', 'INVALID_REPORT', 400);
     }
-    if (input.currency !== ledger_service_1.LEDGER_CURRENCY) {
-        throw new AttributionValidationError(`Unsupported currency "${String(input.currency)}". Explicit ${ledger_service_1.LEDGER_CURRENCY} is required.`, 'UNSUPPORTED_CURRENCY', 400);
+    let currency;
+    try {
+        currency = (0, currencies_1.normalizeAndValidateCurrency)(input.currency || currencies_1.DEFAULT_LEGACY_CURRENCY);
+    }
+    catch {
+        throw new AttributionValidationError(`Unsupported currency "${String(input.currency)}". Explicit ISO 4217 supported currency code is required.`, 'UNSUPPORTED_CURRENCY', 400);
     }
     const reportedGrossRevenueCents = (0, ledger_service_1.parsePositiveBigIntAmount)(input.reportedGrossRevenueCents, 'reportedGrossRevenueCents');
     const providerFeeCents = input.providerFeeCents === undefined
@@ -76,6 +99,21 @@ function validateProviderRevenueReportLine(input) {
     if (providerFeeCents + invalidTrafficDeductionCents > reportedGrossRevenueCents) {
         throw new AttributionValidationError('Provider fees and invalid-traffic deductions cannot exceed reported gross revenue.', 'NEGATIVE_NET_REVENUE', 400);
     }
+    let originalCurrency;
+    if (typeof input.originalCurrency === 'string' && input.originalCurrency.trim()) {
+        try {
+            originalCurrency = (0, currencies_1.normalizeAndValidateCurrency)(input.originalCurrency);
+        }
+        catch {
+            throw new AttributionValidationError(`Unsupported originalCurrency "${String(input.originalCurrency)}".`, 'UNSUPPORTED_CURRENCY', 400);
+        }
+    }
+    const originalGrossRevenueCents = input.originalGrossRevenueCents !== undefined && input.originalGrossRevenueCents !== null
+        ? (0, ledger_service_1.parsePositiveBigIntAmount)(input.originalGrossRevenueCents, 'originalGrossRevenueCents')
+        : undefined;
+    const originalNetRevenueCents = input.originalNetRevenueCents !== undefined && input.originalNetRevenueCents !== null
+        ? (0, ledger_service_1.parseNonNegativeBigIntAmount)(input.originalNetRevenueCents, 'originalNetRevenueCents')
+        : undefined;
     return {
         sourceType: 'PROVIDER_REPORT',
         externalReportId: input.externalReportId.trim(),
@@ -89,13 +127,20 @@ function validateProviderRevenueReportLine(input) {
         reportedGrossRevenueCents,
         providerFeeCents,
         invalidTrafficDeductionCents,
-        currency: ledger_service_1.LEDGER_CURRENCY,
+        currency,
+        ...(typeof input.providerSettlementId === 'string' && input.providerSettlementId.trim()
+            ? { providerSettlementId: input.providerSettlementId.trim() }
+            : {}),
+        ...(originalCurrency ? { originalCurrency } : {}),
+        ...(originalGrossRevenueCents !== undefined ? { originalGrossRevenueCents } : {}),
+        ...(originalNetRevenueCents !== undefined ? { originalNetRevenueCents } : {}),
         isInvalidTraffic: input.isInvalidTraffic === true,
         reportedAt: input.reportedAt instanceof Date ? input.reportedAt : new Date(),
     };
 }
 /**
- * Splits verified net revenue into Creator-attributable and Platform-attributable RWF integer amounts.
+ * Splits verified net revenue into Creator-attributable and Platform-attributable integer amounts
+ * strictly within the report's verified currency.
  * Enforces explicit approved policy (never invents defaults) and applies prospective Shorts rate cleanly.
  * Guarantees conservation: creatorAttributableCents + platformAttributableCents + escrowWithheldCents === verifiedNetRevenueCents.
  */
@@ -133,7 +178,7 @@ function computeRevenueAllocation(input) {
         platformAttributableCents,
         escrowWithheldCents,
         ledgerReferenceId: `attr:${verified.channelId}:${reportHash}`,
-        currency: ledger_service_1.LEDGER_CURRENCY,
+        currency: verified.currency,
     };
 }
 class PrismaRevenueAttributionRepository {
@@ -160,6 +205,7 @@ class PrismaRevenueAttributionRepository {
         return null;
     }
     async findVideoAttributionContext(videoId) {
+        const caps = await (0, schemaCapabilities_1.getFinancialSchemaCapabilities)(this.prismaClient);
         const video = await this.prismaClient.video.findUnique({
             where: { id: videoId },
             select: {
@@ -169,7 +215,14 @@ class PrismaRevenueAttributionRepository {
                 status: true,
                 visibility: true,
                 copyrightReviewStatus: true,
-                channel: { select: { isMonetized: true } },
+                channel: {
+                    select: {
+                        isMonetized: true,
+                        ...(caps.hasChannelWalletPreferenceTable
+                            ? { walletPreference: { select: { earningsCurrency: true } } }
+                            : {}),
+                    },
+                },
                 escrowHolds: {
                     where: { status: 'HELD' },
                     select: { id: true },
@@ -179,6 +232,7 @@ class PrismaRevenueAttributionRepository {
         });
         if (!video)
             return null;
+        const rawChannelCurr = video.channel?.walletPreference?.earningsCurrency;
         return {
             id: video.id,
             channelId: video.channelId,
@@ -188,7 +242,19 @@ class PrismaRevenueAttributionRepository {
             copyrightReviewStatus: video.copyrightReviewStatus,
             channelIsMonetized: Boolean(video.channel?.isMonetized),
             hasActiveEscrowHold: Array.isArray(video.escrowHolds) && video.escrowHolds.length > 0,
+            ...(caps.hasChannelWalletPreferenceTable
+                ? {
+                    creatorEarningsCurrency: (0, currencies_1.normalizeAndValidateCurrency)(rawChannelCurr || currencies_1.DEFAULT_CREATOR_CURRENCY),
+                }
+                : {}),
         };
+    }
+    async findSettlementById(settlementId) {
+        const caps = await (0, schemaCapabilities_1.getFinancialSchemaCapabilities)(this.prismaClient);
+        if (!caps.hasProviderSettlementTable) {
+            return null;
+        }
+        return new prismaProviderSettlementStore_1.PrismaProviderSettlementRepository(this.prismaClient).findSettlementById(settlementId);
     }
     async findMatchingTelemetryEvents(input) {
         return this.prismaClient.adEvent.findMany({
@@ -202,7 +268,18 @@ class PrismaRevenueAttributionRepository {
         });
     }
     async findAttributionLine(provider, periodMonth, externalReportId) {
-        return this.prismaClient.adRevenueAttributionLine.findUnique({
+        const caps = await (0, schemaCapabilities_1.getFinancialSchemaCapabilities)(this.prismaClient);
+        const selectFields = {
+            id: true,
+            channelId: true,
+            videoId: true,
+            creatorAttributableCents: true,
+            ledgerReferenceId: true,
+            status: true,
+            ...(caps.hasAttributionCurrency ? { currency: true } : {}),
+            ...(caps.hasAttributionSettlementLink ? { providerSettlementId: true } : {}),
+        };
+        const row = await this.prismaClient.adRevenueAttributionLine.findUnique({
             where: {
                 provider_periodMonth_externalReportId: {
                     provider,
@@ -210,15 +287,9 @@ class PrismaRevenueAttributionRepository {
                     externalReportId,
                 },
             },
-            select: {
-                id: true,
-                channelId: true,
-                videoId: true,
-                creatorAttributableCents: true,
-                ledgerReferenceId: true,
-                status: true,
-            },
+            select: selectFields,
         });
+        return row ? { ...row, currency: row.currency || currencies_1.DEFAULT_LEGACY_CURRENCY } : null;
     }
     async hasAttributionLine(provider, periodMonth, externalReportId) {
         const existing = await this.prismaClient.adRevenueAttributionLine.findUnique({
@@ -236,36 +307,75 @@ class PrismaRevenueAttributionRepository {
     async recordAttributionLines(reconciliationId, lines) {
         let insertedCount = 0;
         const duplicateKeys = [];
+        const caps = await (0, schemaCapabilities_1.getFinancialSchemaCapabilities)(this.prismaClient);
         for (const line of lines) {
             try {
-                await this.prismaClient.adRevenueAttributionLine.create({
-                    data: {
-                        reconciliationId,
-                        provider: line.provider,
-                        periodMonth: line.periodMonth,
-                        externalReportId: line.externalReportId,
-                        videoId: line.videoId,
-                        channelId: line.channelId,
-                        sessionId: line.sessionId ?? null,
-                        isShort: line.isShort,
-                        reportedGrossRevenueCents: line.reportedGrossRevenueCents,
-                        providerFeeCents: line.providerFeeCents,
-                        invalidTrafficDeductionCents: line.invalidTrafficDeductionCents,
-                        verifiedNetRevenueCents: line.verifiedNetRevenueCents,
-                        appliedCreatorShareBps: line.appliedCreatorShareBps,
-                        appliedShortsRateBps: line.appliedShortsRateBps,
-                        standardCreatorShareCents: line.standardCreatorShareCents,
-                        creatorAttributableCents: line.creatorAttributableCents,
-                        platformAttributableCents: line.platformAttributableCents,
-                        escrowWithheldCents: line.escrowWithheldCents,
-                        ledgerReferenceId: line.ledgerReferenceId,
-                        status: line.status,
-                    },
-                });
+                if (!caps.hasAttributionCurrency && typeof this.prismaClient.$executeRaw === 'function') {
+                    const lineId = node_crypto_1.default.randomUUID();
+                    await this.prismaClient.$executeRaw `
+            INSERT INTO "AdRevenueAttributionLine" (
+              "id", "reconciliationId", "provider", "periodMonth", "externalReportId",
+              "videoId", "channelId", "sessionId", "isShort",
+              "reportedGrossRevenueCents", "providerFeeCents", "invalidTrafficDeductionCents", "verifiedNetRevenueCents",
+              "appliedCreatorShareBps", "appliedShortsRateBps", "standardCreatorShareCents",
+              "creatorAttributableCents", "platformAttributableCents", "escrowWithheldCents",
+              "ledgerReferenceId", "status", "createdAt"
+            ) VALUES (
+              ${lineId}::uuid, ${reconciliationId}::uuid, ${line.provider}, ${line.periodMonth}, ${line.externalReportId},
+              ${line.videoId}::uuid, ${line.channelId}::uuid, ${line.sessionId ?? null}, ${line.isShort},
+              ${line.reportedGrossRevenueCents}, ${line.providerFeeCents}, ${line.invalidTrafficDeductionCents}, ${line.verifiedNetRevenueCents},
+              ${line.appliedCreatorShareBps}, ${line.appliedShortsRateBps}, ${line.standardCreatorShareCents},
+              ${line.creatorAttributableCents}, ${line.platformAttributableCents}, ${line.escrowWithheldCents},
+              ${line.ledgerReferenceId}, ${line.status}::"AdRevenueAttributionStatus", NOW()
+            )
+          `;
+                }
+                else {
+                    await this.prismaClient.adRevenueAttributionLine.create({
+                        data: {
+                            reconciliationId,
+                            provider: line.provider,
+                            periodMonth: line.periodMonth,
+                            externalReportId: line.externalReportId,
+                            videoId: line.videoId,
+                            channelId: line.channelId,
+                            sessionId: line.sessionId ?? null,
+                            isShort: line.isShort,
+                            reportedGrossRevenueCents: line.reportedGrossRevenueCents,
+                            providerFeeCents: line.providerFeeCents,
+                            invalidTrafficDeductionCents: line.invalidTrafficDeductionCents,
+                            verifiedNetRevenueCents: line.verifiedNetRevenueCents,
+                            appliedCreatorShareBps: line.appliedCreatorShareBps,
+                            appliedShortsRateBps: line.appliedShortsRateBps,
+                            standardCreatorShareCents: line.standardCreatorShareCents,
+                            creatorAttributableCents: line.creatorAttributableCents,
+                            platformAttributableCents: line.platformAttributableCents,
+                            escrowWithheldCents: line.escrowWithheldCents,
+                            ledgerReferenceId: line.ledgerReferenceId,
+                            status: line.status,
+                            ...(caps.hasAttributionCurrency && line.currency ? { currency: line.currency } : {}),
+                            ...(caps.hasAttributionSettlementLink
+                                ? {
+                                    ...(line.providerSettlementId ? { providerSettlementId: line.providerSettlementId } : {}),
+                                    ...(line.originalCurrency ? { originalCurrency: line.originalCurrency } : {}),
+                                    ...(line.originalGrossRevenue !== undefined && line.originalGrossRevenue !== null
+                                        ? { originalGrossRevenue: line.originalGrossRevenue }
+                                        : {}),
+                                    ...(line.originalNetRevenue !== undefined && line.originalNetRevenue !== null
+                                        ? { originalNetRevenue: line.originalNetRevenue }
+                                        : {}),
+                                }
+                                : {}),
+                        },
+                        select: { id: true },
+                    });
+                }
                 insertedCount += 1;
             }
             catch (err) {
-                if (err?.code === 'P2002') {
+                if (err?.code === 'P2002'
+                    || err?.meta?.code === '23505'
+                    || /23505|unique constraint/i.test(String(err?.message))) {
                     duplicateKeys.push(`${line.provider}::${line.periodMonth}::${line.externalReportId}`);
                     continue;
                 }
@@ -275,21 +385,210 @@ class PrismaRevenueAttributionRepository {
         return { insertedCount, duplicateKeys };
     }
     async createReconciliationRecord(input) {
-        return this.prismaClient.revenueReconciliation.create({
-            data: input,
-            select: { id: true },
+        const caps = await (0, schemaCapabilities_1.getFinancialSchemaCapabilities)(this.prismaClient);
+        if (!caps.hasReconciliationCurrency && typeof this.prismaClient.$executeRaw === 'function') {
+            const reconId = node_crypto_1.default.randomUUID();
+            await this.prismaClient.$executeRaw `
+        INSERT INTO "RevenueReconciliation"
+          ("id", "monthYear", "grossProviderRevenueCents", "platformShareCents", "creatorPoolCents", "status", "finalizedAt", "createdAt")
+        VALUES
+          (${reconId}::uuid, ${input.monthYear}, ${input.grossProviderRevenueCents}, ${input.platformShareCents}, ${input.creatorPoolCents}, ${input.status}::"ReconStatus", ${input.finalizedAt}, NOW())
+      `;
+            return { id: reconId };
+        }
+        const currency = (0, currencies_1.normalizeAndValidateCurrency)(input.currency || currencies_1.DEFAULT_LEGACY_CURRENCY);
+        const revisionNumber = input.revisionNumber ?? 1;
+        return this.prismaClient.$transaction(async (tx) => {
+            const created = await tx.revenueReconciliation.create({
+                data: {
+                    monthYear: input.monthYear,
+                    grossProviderRevenueCents: input.grossProviderRevenueCents,
+                    platformShareCents: input.platformShareCents,
+                    creatorPoolCents: input.creatorPoolCents,
+                    status: input.status,
+                    finalizedAt: input.finalizedAt,
+                    ...(caps.hasReconciliationCurrency ? { currency } : {}),
+                    ...(caps.hasReconciliationSettlementLink && input.providerSettlementId
+                        ? { providerSettlementId: input.providerSettlementId }
+                        : {}),
+                    ...(caps.hasReconciliationRevision
+                        ? {
+                            revisionNumber,
+                            ...(input.supersedesReconciliationId
+                                ? { supersedesReconciliationId: input.supersedesReconciliationId }
+                                : {}),
+                        }
+                        : {}),
+                },
+                select: { id: true },
+            });
+            if (caps.hasRevenueReconciliationEventTable && tx.revenueReconciliationEvent) {
+                await tx.revenueReconciliationEvent.create({
+                    data: {
+                        reconciliationId: created.id,
+                        version: revisionNumber,
+                        eventType: input.supersedesReconciliationId ? 'CORRECTION_CREATED' : 'BATCH_CREATED',
+                        previousStatus: null,
+                        newStatus: input.status,
+                        grossProviderRevenueCents: input.grossProviderRevenueCents,
+                        platformShareCents: input.platformShareCents,
+                        creatorPoolCents: input.creatorPoolCents,
+                        currency,
+                        providerSettlementId: input.providerSettlementId ?? null,
+                        supersedesReconciliationId: input.supersedesReconciliationId ?? null,
+                        actorId: input.actor?.id ?? null,
+                        actorRole: input.actor?.role ?? null,
+                        reason: input.reason ?? 'Reconciliation batch initiated from verified provider reports.',
+                    },
+                });
+            }
+            return { id: created.id };
         });
     }
     async updateReconciliationTotals(id, totals) {
-        await this.prismaClient.revenueReconciliation.update({
-            where: { id },
-            data: totals,
+        const caps = await (0, schemaCapabilities_1.getFinancialSchemaCapabilities)(this.prismaClient);
+        await this.prismaClient.$transaction(async (tx) => {
+            const existing = await tx.revenueReconciliation.findUnique({
+                where: { id },
+                select: {
+                    id: true,
+                    status: true,
+                    ...(caps.hasReconciliationCurrency ? { currency: true } : {}),
+                    ...(caps.hasReconciliationSettlementLink ? { providerSettlementId: true } : {}),
+                    ...(caps.hasReconciliationRevision ? { revisionNumber: true, supersedesReconciliationId: true } : {}),
+                },
+            });
+            if (!existing) {
+                throw new AttributionValidationError('Reconciliation batch not found.', 'RECONCILIATION_NOT_FOUND', 404);
+            }
+            await tx.revenueReconciliation.update({
+                where: { id },
+                data: {
+                    grossProviderRevenueCents: totals.grossProviderRevenueCents,
+                    platformShareCents: totals.platformShareCents,
+                    creatorPoolCents: totals.creatorPoolCents,
+                    status: totals.status,
+                    ...(totals.finalizedAt ? { finalizedAt: totals.finalizedAt } : {}),
+                },
+                select: { id: true },
+            });
+            if (caps.hasRevenueReconciliationEventTable && tx.revenueReconciliationEvent) {
+                await tx.revenueReconciliationEvent.create({
+                    data: {
+                        reconciliationId: id,
+                        version: Number(existing.revisionNumber ?? 1),
+                        eventType: totals.isDuplicateAdjusted
+                            ? 'TOTALS_ADJUSTED_DEDUP'
+                            : totals.status === 'DISTRIBUTED'
+                                ? 'BATCH_DISTRIBUTED'
+                                : 'BATCH_FINALIZED',
+                        previousStatus: existing.status,
+                        newStatus: totals.status,
+                        grossProviderRevenueCents: totals.grossProviderRevenueCents,
+                        platformShareCents: totals.platformShareCents,
+                        creatorPoolCents: totals.creatorPoolCents,
+                        currency: existing.currency || currencies_1.DEFAULT_LEGACY_CURRENCY,
+                        providerSettlementId: existing.providerSettlementId ?? null,
+                        supersedesReconciliationId: existing.supersedesReconciliationId ?? null,
+                        actorId: totals.actor?.id ?? null,
+                        actorRole: totals.actor?.role ?? null,
+                        reason: totals.reason ??
+                            (totals.isDuplicateAdjusted
+                                ? 'Adjusted batch totals after excluding concurrent duplicate attribution lines before final lock.'
+                                : `Finalized reconciliation batch in ${totals.status} status.`),
+                    },
+                });
+            }
         });
     }
     async updateReconciliationStatus(id, status) {
         await this.prismaClient.revenueReconciliation.update({
             where: { id },
             data: { status },
+            select: { id: true },
+        });
+    }
+    async listReconciliationEvents(reconciliationId) {
+        const caps = await (0, schemaCapabilities_1.getFinancialSchemaCapabilities)(this.prismaClient);
+        if (!caps.hasRevenueReconciliationEventTable || !this.prismaClient.revenueReconciliationEvent) {
+            return [];
+        }
+        return this.prismaClient.revenueReconciliationEvent.findMany({
+            where: { reconciliationId },
+            orderBy: { createdAt: 'asc' },
+        });
+    }
+    /**
+     * Creates an immutable superseding correction batch linked to a previously
+     * finalized/distributed batch WITHOUT mutating the locked historical header row.
+     */
+    async createSupersedingCorrectionRecord(input) {
+        const caps = await (0, schemaCapabilities_1.getFinancialSchemaCapabilities)(this.prismaClient);
+        const reason = input.reason.trim();
+        if (!reason) {
+            throw new AttributionValidationError('Correction reason is required.', 'INVALID_CORRECTION_REASON', 400);
+        }
+        return this.prismaClient.$transaction(async (tx) => {
+            const prior = await tx.revenueReconciliation.findUnique({
+                where: { id: input.supersedesReconciliationId },
+                select: {
+                    id: true,
+                    monthYear: true,
+                    status: true,
+                    ...(caps.hasReconciliationCurrency ? { currency: true } : {}),
+                    ...(caps.hasReconciliationSettlementLink ? { providerSettlementId: true } : {}),
+                    ...(caps.hasReconciliationRevision ? { revisionNumber: true } : {}),
+                },
+            });
+            if (!prior) {
+                throw new AttributionValidationError('Prior reconciliation batch not found.', 'RECONCILIATION_NOT_FOUND', 404);
+            }
+            const nextRevision = Number(prior.revisionNumber ?? 1) + 1;
+            const curr = prior.currency || currencies_1.DEFAULT_LEGACY_CURRENCY;
+            const settlementId = prior.providerSettlementId ?? null;
+            const finalizedAt = input.status === 'REPORTED' ? null : new Date();
+            const created = await tx.revenueReconciliation.create({
+                data: {
+                    monthYear: prior.monthYear,
+                    grossProviderRevenueCents: input.grossProviderRevenueCents,
+                    platformShareCents: input.platformShareCents,
+                    creatorPoolCents: input.creatorPoolCents,
+                    status: input.status,
+                    finalizedAt,
+                    ...(caps.hasReconciliationCurrency ? { currency: curr } : {}),
+                    ...(caps.hasReconciliationSettlementLink && settlementId
+                        ? { providerSettlementId: settlementId }
+                        : {}),
+                    ...(caps.hasReconciliationRevision
+                        ? {
+                            revisionNumber: nextRevision,
+                            supersedesReconciliationId: prior.id,
+                        }
+                        : {}),
+                },
+                select: { id: true },
+            });
+            if (caps.hasRevenueReconciliationEventTable && tx.revenueReconciliationEvent) {
+                await tx.revenueReconciliationEvent.create({
+                    data: {
+                        reconciliationId: created.id,
+                        version: nextRevision,
+                        eventType: 'CORRECTION_CREATED',
+                        previousStatus: prior.status,
+                        newStatus: input.status,
+                        grossProviderRevenueCents: input.grossProviderRevenueCents,
+                        platformShareCents: input.platformShareCents,
+                        creatorPoolCents: input.creatorPoolCents,
+                        currency: curr,
+                        providerSettlementId: settlementId,
+                        supersedesReconciliationId: prior.id,
+                        actorId: input.actor.id,
+                        actorRole: input.actor.role,
+                        reason,
+                    },
+                });
+            }
+            return { id: created.id, revisionNumber: nextRevision };
         });
     }
 }
@@ -328,12 +627,7 @@ class RevenueAttributionService {
         if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(input.periodMonth)) {
             throw new AttributionValidationError('periodMonth must follow YYYY-MM format.', 'INVALID_PERIOD', 400);
         }
-        if (!input.policy
-            || !Number.isInteger(input.policy.creatorShareBasisPoints)
-            || input.policy.creatorShareBasisPoints < 0
-            || input.policy.creatorShareBasisPoints > 10_000) {
-            throw new AttributionPolicyError('Revenue reconciliation is unavailable until an approved revenue allocation policy is configured.');
-        }
+        assertValidAllocationPolicy(input.policy);
         if (!Array.isArray(input.reports) || input.reports.length === 0) {
             throw new AttributionValidationError('At least one verified provider report is required. Missing provider reports cannot be fabricated.', 'MISSING_PROVIDER_REPORTS', 400);
         }
@@ -345,31 +639,92 @@ class RevenueAttributionService {
             }
             return report;
         });
+        const batchCurrency = validatedReports[0]?.currency || currencies_1.DEFAULT_LEGACY_CURRENCY;
+        const hasMixedCurrencies = validatedReports.some((r) => r.currency !== batchCurrency);
+        if (hasMixedCurrencies) {
+            throw new AttributionValidationError('All provider reports in a single reconciliation batch must share the same currency. Multi-currency reports must be partitioned or converted before batch reconciliation.', 'MIXED_BATCH_CURRENCY_NOT_ALLOWED', 400);
+        }
         return this.withPeriodLock(input.periodMonth, () => this.executeValidatedBatchReconciliation({
             periodMonth: input.periodMonth,
             validatedReports,
+            batchCurrency,
             policy: input.policy,
+            providerSettlementId: input.providerSettlementId,
             actor: input.actor,
         }));
+    }
+    async validateSettlementCurrencyBoundary(input) {
+        if (typeof this.repo.findSettlementById !== 'function') {
+            return null;
+        }
+        const settlement = await this.repo.findSettlementById(input.settlementId);
+        if (!settlement) {
+            throw new AttributionValidationError(`Provider settlement "${input.settlementId}" was not found.`, 'SETTLEMENT_NOT_FOUND', 404);
+        }
+        if (settlement.settlementStatus === 'ALLOCATED') {
+            throw new AttributionValidationError(`Provider settlement "${input.settlementId}" has already been allocated.`, 'ALREADY_ALLOCATED', 409);
+        }
+        if (settlement.settlementStatus === 'ESTIMATED'
+            || settlement.settlementStatus === 'CONFIRMED'
+            || settlement.settlementStatus === 'PAYMENT_INITIATED'
+            || settlement.settlementStatus === 'PARTIAL_RECEIVED'
+            || settlement.settlementStatus === 'DISPUTED') {
+            throw new AttributionValidationError(`Provider settlement "${input.settlementId}" is in "${settlement.settlementStatus}" status and cannot be allocated.`, 'SETTLEMENT_NOT_ALLOCATABLE', 409);
+        }
+        if (settlement.conversionStatus === 'PENDING_EVIDENCE') {
+            throw new AttributionValidationError(`Provider settlement "${input.settlementId}" lacks verified conversion evidence.`, 'MISSING_CONVERSION_EVIDENCE', 400);
+        }
+        const origCurr = (0, currencies_1.normalizeAndValidateCurrency)(settlement.originalSettlementCurrency);
+        const treasuryCurr = (0, currencies_1.normalizeAndValidateCurrency)(settlement.actualReceivedCurrency || origCurr);
+        const targetCurr = (0, currencies_1.normalizeAndValidateCurrency)(input.allocationCurrency);
+        if (treasuryCurr !== origCurr && targetCurr === treasuryCurr) {
+            // Treasury converted USD -> RWF is strictly an internal cash/treasury conversion and NEVER authorizes RWF creator credits.
+            const isUsdToRwfTreasury = origCurr === currencies_1.DEFAULT_CREATOR_CURRENCY && treasuryCurr === currencies_1.DEFAULT_LEGACY_CURRENCY;
+            const explicitAuth = Boolean(input.policy.allowTreasuryCurrencyForAllocation
+                && input.policy.creatorConversionAuthorizationRef?.trim()
+                && input.policy.designatedCreatorCurrency === targetCurr);
+            if (isUsdToRwfTreasury || !explicitAuth) {
+                throw new AttributionValidationError(`Treasury conversion of settlement "${input.settlementId}" from ${origCurr} to ${treasuryCurr} does not authorize crediting creator earnings in ${targetCurr}. Preserve creator earnings in ${origCurr} or obtain explicit creator-conversion authorization.`, 'TREASURY_FX_CANNOT_CONVERT_CREATOR_CURRENCY', 400);
+            }
+        }
+        else if (treasuryCurr === origCurr && targetCurr !== origCurr) {
+            throw new AttributionValidationError(`Settlement "${input.settlementId}" settled in ${origCurr}; cannot allocate reports in ${targetCurr}.`, 'SETTLEMENT_CURRENCY_MISMATCH', 400);
+        }
+        return settlement;
     }
     async executeValidatedBatchReconciliation(input) {
         const shortsRateBasisPoints = await this.repo.getShortsRateBasisPoints();
         if (shortsRateBasisPoints === null) {
             throw new AttributionPolicyError('Shorts monetization rate setting is unavailable in persistence; failing closed.', 'SHORTS_SETTING_UNAVAILABLE', 503);
         }
+        // Validate all linked settlements before evaluating/crediting any lines
+        const linkedSettlementIds = new Set();
+        if (input.providerSettlementId) {
+            linkedSettlementIds.add(input.providerSettlementId);
+        }
+        for (const report of input.validatedReports) {
+            if (report.providerSettlementId) {
+                linkedSettlementIds.add(report.providerSettlementId);
+            }
+        }
+        const loadedSettlements = new Map();
+        for (const stlId of linkedSettlementIds) {
+            const stl = await this.validateSettlementCurrencyBoundary({
+                settlementId: stlId,
+                allocationCurrency: input.batchCurrency,
+                policy: input.policy,
+            });
+            if (stl) {
+                loadedSettlements.set(stlId, stl);
+            }
+        }
         const seenExternalIds = new Set();
-        let allocations = [];
-        const pendingPersistLines = [];
-        const pendingVerifiedByKey = new Map();
+        const stagedItems = [];
         const rejectedLines = [];
         let duplicateLineCount = 0;
-        let totalReportedGrossCents = 0n;
-        let totalProviderFeesCents = 0n;
-        let totalInvalidTrafficDeductionCents = 0n;
-        let totalVerifiedNetRevenueCents = 0n;
-        let totalCreatorAttributableCents = 0n;
-        let totalPlatformAttributableCents = 0n;
-        let totalEscrowWithheldCents = 0n;
+        // Phase 1: Full pre-flight validation (creator designated currency separation + eligibility + telemetry)
+        // Zero wallet credits or Reconciliation inserts occur if any currency separation check fails.
+        const verifiedNetBySettlement = new Map();
         for (const report of input.validatedReports) {
             const dedupKey = `${report.provider}::${report.periodMonth}::${report.externalReportId}`;
             if (seenExternalIds.has(dedupKey)) {
@@ -390,7 +745,7 @@ class RevenueAttributionService {
                     invalidTrafficDeductionCents: report.invalidTrafficDeductionCents,
                     verifiedNetRevenueCents: 0n,
                     matchedTelemetryEventIds: [],
-                    currency: ledger_service_1.LEDGER_CURRENCY,
+                    currency: report.currency,
                 });
                 continue;
             }
@@ -414,7 +769,7 @@ class RevenueAttributionService {
                     invalidTrafficDeductionCents: report.invalidTrafficDeductionCents,
                     verifiedNetRevenueCents: 0n,
                     matchedTelemetryEventIds: [],
-                    currency: ledger_service_1.LEDGER_CURRENCY,
+                    currency: report.currency,
                 });
                 continue;
             }
@@ -441,9 +796,16 @@ class RevenueAttributionService {
                     invalidTrafficDeductionCents: report.invalidTrafficDeductionCents,
                     verifiedNetRevenueCents: 0n,
                     matchedTelemetryEventIds: [],
-                    currency: ledger_service_1.LEDGER_CURRENCY,
+                    currency: report.currency,
                 });
                 continue;
+            }
+            // Enforce strict separation between provider/treasury currency and creator designated earnings currency
+            if (videoCtx.creatorEarningsCurrency) {
+                const creatorCurrency = (0, currencies_1.normalizeAndValidateCurrency)(videoCtx.creatorEarningsCurrency);
+                if (report.currency !== creatorCurrency) {
+                    throw new AttributionValidationError(`Creator channel "${report.channelId}" designates "${creatorCurrency}" as its wallet earnings currency; cannot allocate "${report.currency}" report "${report.externalReportId}" without explicit creator currency alignment.`, 'CREATOR_CURRENCY_MISMATCH', 400);
+                }
             }
             if (report.isInvalidTraffic) {
                 rejectedLines.push({
@@ -462,7 +824,7 @@ class RevenueAttributionService {
                     invalidTrafficDeductionCents: report.invalidTrafficDeductionCents,
                     verifiedNetRevenueCents: 0n,
                     matchedTelemetryEventIds: [],
-                    currency: ledger_service_1.LEDGER_CURRENCY,
+                    currency: report.currency,
                 });
                 continue;
             }
@@ -495,11 +857,23 @@ class RevenueAttributionService {
                     invalidTrafficDeductionCents: report.invalidTrafficDeductionCents,
                     verifiedNetRevenueCents: 0n,
                     matchedTelemetryEventIds: [],
-                    currency: ledger_service_1.LEDGER_CURRENCY,
+                    currency: report.currency,
                 });
                 continue;
             }
             const verifiedNetRevenueCents = report.reportedGrossRevenueCents - report.providerFeeCents - report.invalidTrafficDeductionCents;
+            const linkedSettlementId = report.providerSettlementId || input.providerSettlementId;
+            if (linkedSettlementId && loadedSettlements.has(linkedSettlementId)) {
+                const nextStlTotal = (verifiedNetBySettlement.get(linkedSettlementId) ?? 0n) + verifiedNetRevenueCents;
+                verifiedNetBySettlement.set(linkedSettlementId, nextStlTotal);
+                const stl = loadedSettlements.get(linkedSettlementId);
+                const settledCapUnits = report.currency === stl.originalSettlementCurrency
+                    ? stl.netSettlementAmountUnits
+                    : (stl.actualReceivedAmountUnits ?? stl.netSettlementAmountUnits);
+                if (nextStlTotal > settledCapUnits) {
+                    throw new AttributionValidationError(`Verified net revenue (${nextStlTotal.toString()} ${report.currency}) exceeds settlement "${linkedSettlementId}" verified capacity (${settledCapUnits.toString()}).`, 'SETTLEMENT_OVER_ALLOCATION', 400);
+                }
+            }
             const verified = {
                 stage: 'VERIFIED_REVENUE',
                 externalReportId: report.externalReportId,
@@ -515,41 +889,14 @@ class RevenueAttributionService {
                 invalidTrafficDeductionCents: report.invalidTrafficDeductionCents,
                 verifiedNetRevenueCents,
                 matchedTelemetryEventIds: validProofEvents.map((e) => e.id),
-                currency: ledger_service_1.LEDGER_CURRENCY,
+                currency: report.currency,
             };
             const allocation = computeRevenueAllocation({
                 verified,
                 policy: input.policy,
                 shortsRateBasisPoints,
             });
-            if (allocation.creatorAttributableCents > 0n) {
-                const creditResult = await this.ledger.creditRevenue({
-                    channelId: allocation.channelId,
-                    amountCents: allocation.creatorAttributableCents,
-                    referenceId: allocation.ledgerReferenceId,
-                    status: 'AVAILABLE',
-                });
-                if (creditResult.duplicate) {
-                    duplicateLineCount += 1;
-                    rejectedLines.push({
-                        ...verified,
-                        verifiedStatus: 'DUPLICATE_REPORT',
-                        rejectionReason: 'Attribution already credited to wallet ledger',
-                        verifiedNetRevenueCents: 0n,
-                    });
-                    continue;
-                }
-            }
-            totalReportedGrossCents += report.reportedGrossRevenueCents;
-            totalProviderFeesCents += report.providerFeeCents;
-            totalInvalidTrafficDeductionCents += report.invalidTrafficDeductionCents;
-            totalVerifiedNetRevenueCents += verifiedNetRevenueCents;
-            totalCreatorAttributableCents += allocation.creatorAttributableCents;
-            totalPlatformAttributableCents += allocation.platformAttributableCents;
-            totalEscrowWithheldCents += allocation.escrowWithheldCents;
-            allocations.push(allocation);
-            pendingVerifiedByKey.set(dedupKey, verified);
-            pendingPersistLines.push({
+            const persistLine = {
                 provider: report.provider,
                 periodMonth: report.periodMonth,
                 externalReportId: report.externalReportId,
@@ -573,20 +920,86 @@ class RevenueAttributionService {
                     : allocation.creatorAttributableCents > 0n
                         ? 'VERIFIED_CREDITED'
                         : 'VERIFIED_ZERO_NET',
+                currency: allocation.currency,
+                ...(linkedSettlementId ? { providerSettlementId: linkedSettlementId } : {}),
+                ...(report.originalCurrency ? { originalCurrency: report.originalCurrency } : {}),
+                ...(report.originalGrossRevenueCents !== undefined
+                    ? { originalGrossRevenue: report.originalGrossRevenueCents }
+                    : {}),
+                ...(report.originalNetRevenueCents !== undefined
+                    ? { originalNetRevenue: report.originalNetRevenueCents }
+                    : {}),
+            };
+            stagedItems.push({
+                dedupKey,
+                report,
+                verified,
+                allocation,
+                persistLine,
+                linkedSettlementId,
             });
         }
+        // Phase 2: Credit wallets + persist batch as REPORTED -> persist lines -> finalize & lock RevenueReconciliation
+        let allocations = [];
+        const pendingPersistLines = [];
+        const pendingVerifiedByKey = new Map();
+        let totalReportedGrossCents = 0n;
+        let totalProviderFeesCents = 0n;
+        let totalInvalidTrafficDeductionCents = 0n;
+        let totalVerifiedNetRevenueCents = 0n;
+        let totalCreatorAttributableCents = 0n;
+        let totalPlatformAttributableCents = 0n;
+        let totalEscrowWithheldCents = 0n;
+        for (const item of stagedItems) {
+            if (item.allocation.creatorAttributableCents > 0n) {
+                const creditResult = await this.ledger.creditRevenue({
+                    channelId: item.allocation.channelId,
+                    amountCents: item.allocation.creatorAttributableCents,
+                    referenceId: item.allocation.ledgerReferenceId,
+                    status: 'AVAILABLE',
+                    currency: item.allocation.currency,
+                });
+                if (creditResult.duplicate) {
+                    duplicateLineCount += 1;
+                    rejectedLines.push({
+                        ...item.verified,
+                        verifiedStatus: 'DUPLICATE_REPORT',
+                        rejectionReason: 'Attribution already credited to wallet ledger',
+                        verifiedNetRevenueCents: 0n,
+                    });
+                    continue;
+                }
+            }
+            totalReportedGrossCents += item.report.reportedGrossRevenueCents;
+            totalProviderFeesCents += item.report.providerFeeCents;
+            totalInvalidTrafficDeductionCents += item.report.invalidTrafficDeductionCents;
+            totalVerifiedNetRevenueCents += item.verified.verifiedNetRevenueCents;
+            totalCreatorAttributableCents += item.allocation.creatorAttributableCents;
+            totalPlatformAttributableCents += item.allocation.platformAttributableCents;
+            totalEscrowWithheldCents += item.allocation.escrowWithheldCents;
+            allocations.push(item.allocation);
+            pendingVerifiedByKey.set(item.dedupKey, item.verified);
+            pendingPersistLines.push(item.persistLine);
+        }
         const finalizedAt = new Date();
+        const canFinalizeAfterInsert = typeof this.repo.updateReconciliationTotals === 'function';
+        const finalStatus = allocations.length > 0 ? 'DISTRIBUTED' : 'FINALIZED';
         const reconRecord = await this.repo.createReconciliationRecord({
             monthYear: input.periodMonth,
             grossProviderRevenueCents: totalReportedGrossCents,
             platformShareCents: totalPlatformAttributableCents,
             creatorPoolCents: totalCreatorAttributableCents,
-            status: allocations.length > 0 ? 'DISTRIBUTED' : 'FINALIZED',
-            finalizedAt,
+            status: canFinalizeAfterInsert ? 'REPORTED' : finalStatus,
+            finalizedAt: canFinalizeAfterInsert ? null : finalizedAt,
+            currency: input.batchCurrency,
+            ...(input.providerSettlementId ? { providerSettlementId: input.providerSettlementId } : {}),
+            actor: input.actor,
         });
+        let duplicateAdjusted = false;
         if (pendingPersistLines.length > 0 && typeof this.repo.recordAttributionLines === 'function') {
             const persistRes = await this.repo.recordAttributionLines(reconRecord.id, pendingPersistLines);
             if (persistRes.duplicateKeys.length > 0) {
+                duplicateAdjusted = true;
                 const dupSet = new Set(persistRes.duplicateKeys);
                 const dupExternalIds = new Set();
                 totalReportedGrossCents = 0n;
@@ -619,15 +1032,19 @@ class RevenueAttributionService {
                     totalEscrowWithheldCents += line.escrowWithheldCents;
                 }
                 allocations = allocations.filter((a) => !dupExternalIds.has(a.externalReportId));
-                if (typeof this.repo.updateReconciliationTotals === 'function') {
-                    await this.repo.updateReconciliationTotals(reconRecord.id, {
-                        grossProviderRevenueCents: totalReportedGrossCents,
-                        platformShareCents: totalPlatformAttributableCents,
-                        creatorPoolCents: totalCreatorAttributableCents,
-                        status: allocations.length > 0 ? 'DISTRIBUTED' : 'FINALIZED',
-                    });
-                }
             }
+        }
+        const lockedStatus = allocations.length > 0 ? 'DISTRIBUTED' : 'FINALIZED';
+        if (canFinalizeAfterInsert) {
+            await this.repo.updateReconciliationTotals(reconRecord.id, {
+                grossProviderRevenueCents: totalReportedGrossCents,
+                platformShareCents: totalPlatformAttributableCents,
+                creatorPoolCents: totalCreatorAttributableCents,
+                status: lockedStatus,
+                finalizedAt,
+                isDuplicateAdjusted: duplicateAdjusted,
+                actor: input.actor,
+            });
         }
         await this.auditRecorder({
             actorId: input.actor.id,
@@ -638,7 +1055,10 @@ class RevenueAttributionService {
             outcome: 'SUCCESS',
             metadata: {
                 periodMonth: input.periodMonth,
+                providerSettlementId: input.providerSettlementId ?? null,
                 appliedCreatorShareBasisPoints: input.policy.creatorShareBasisPoints,
+                appliedPolicyVersion: input.policy.policyVersion ?? null,
+                policyApprovedBy: input.policy.approvedBy ?? null,
                 appliedShortsRateBasisPoints: shortsRateBasisPoints,
                 verifiedLineCount: allocations.length,
                 rejectedLineCount: rejectedLines.length,
@@ -658,7 +1078,7 @@ class RevenueAttributionService {
                     reportId: allocation.externalReportId,
                     channelId: allocation.channelId,
                     amountCents: allocation.creatorAttributableCents,
-                    currency: ledger_service_1.LEDGER_CURRENCY,
+                    currency: allocation.currency,
                     provider: 'WATCHTUBE_ADS',
                     timestamp: finalizedAt,
                 });
@@ -669,7 +1089,7 @@ class RevenueAttributionService {
             reconciliationId: reconRecord.id,
             periodMonth: input.periodMonth,
             status: allocations.length > 0 ? 'DISTRIBUTED' : 'FINALIZED',
-            currency: ledger_service_1.LEDGER_CURRENCY,
+            currency: input.batchCurrency,
             appliedCreatorShareBasisPoints: input.policy.creatorShareBasisPoints,
             appliedShortsRateBasisPoints: shortsRateBasisPoints,
             totalReportedGrossCents,
@@ -722,12 +1142,14 @@ class RevenueAttributionService {
             .digest('hex')
             .slice(0, 24);
         const referenceId = `clawback:${originalLine.channelId}:${reportHash}`;
+        const lineCurrency = (0, currencies_1.normalizeAndValidateCurrency)(originalLine.currency || currencies_1.DEFAULT_LEGACY_CURRENCY);
         const result = await this.ledger.recordAdjustmentOrReversal({
             channelId: originalLine.channelId,
             referenceId,
             deltaCents: -clawbackCents,
             status: 'AVAILABLE',
             allowNegativeBalance: input.allowNegativeBalance,
+            currency: lineCurrency,
         });
         if (!result.duplicate) {
             await this.auditRecorder({
@@ -743,6 +1165,7 @@ class RevenueAttributionService {
                     externalReportId,
                     channelId: originalLine.channelId,
                     clawbackCents: clawbackCents.toString(),
+                    currency: lineCurrency,
                     reason,
                 },
             });

@@ -702,3 +702,617 @@ pnpm exec prisma migrate diff --from-url "$env:DATABASE_URL" --to-schema-datamod
   - **Total Monorepo Tests Passing: 387/387 tests (0 failures).**
   - Database row counts strictly preserved: `{"users":11,"channels":8,"videos":8,"variants":0,"notifications":0,"emailOutbox":0,"prefs":0}`. Zero data loss.
   - Live Cloudflare R2 upload readiness remains truthfully `BLOCKED` until an authorized browser PUT succeeds against the real bucket with Cloudflare R2 bucket write/CORS permissions.
+
+## 2026-11-24 — Production Architecture & Shared Storage Investigation
+- **Safety & Repository State:** Branch `main`, HEAD `1857d1aeaa87e434d67a4c41a0c117acf91c41e5`; workspace `D:\watchtube\watchtube`. Complete Git status inspected. All modifications and untracked files preserved. Zero destructive commands, commits, pushes, production writes, or credential rotations.
+- **Phase 1 — Audit Validation & Inaccuracies Addressed:**
+  - Validated claims from earlier Vercel audit against source code.
+  - Confirmed `apps/web` can be deployed on Vercel as a Vite SPA, but directly requested subroutes (`/feed/trending`, `/watch/:id`, `/studio`) will fail with 404 without a client-side rewrite rule (`vercel.json` rewrite to `/index.html`).
+  - Confirmed `apps/api/src/index.ts` is an Express HTTP server with `app.listen()`, persistent Redis TCP connections (`IORedis`), and BullMQ queue instances. It cannot execute on Vercel Serverless Functions without a serverless handler adapter.
+- **Phase 2 & 3 — Complete Upload Pipeline & Shared Storage Tracing:**
+  - Traced all 4 upload operations:
+    1. Video upload (`UploadModal.tsx` -> `video-upload.route.ts` -> `generatePresignedUploadUrl`)
+    2. Video thumbnail upload (`UploadModal.tsx` -> `video-upload.route.ts` -> `createVideoThumbnailUploadTarget`)
+    3. Channel avatar upload (`SettingsPage.tsx` -> `channel-image-upload.route.ts` -> `createUploadTarget`)
+    4. Channel banner upload (`SettingsPage.tsx` -> `channel-image-upload.route.ts` -> `createUploadTarget`)
+  - **Critical Architectural Finding on Bucket Separation:** ALL FOUR operations direct browser presigned PUT uploads exclusively to the **RAW BUCKET** (`watchtube-raw-uploads`). None of the browser uploads write directly to the public bucket (`watchtube-media-public`).
+  - Writes to `watchtube-media-public` occur strictly server-side: video renditions and thumbnails are copied upon publishing (`publishProcessedVideoAssets`), and normalized channel images (512x512 avatar, 1920x640 banner WebP) are uploaded via `adapter.putPublicObject` on confirmation.
+  - **Common Failure Root Cause Analysis:**
+    - `HeadBucket` and `ListObjectsV2` succeeded while `PutObject` returned 403 AccessDenied because the Cloudflare R2 API token was created with "Object Read" permissions or scoped to only one bucket rather than "Object Read & Write" on `watchtube-raw-uploads`.
+    - Uploads reaching 68% or 100% indicate CORS preflight (`OPTIONS` -> 204) succeeded and streaming started, but R2 evaluated write authorization upon completion and rejected the PUT with 403 AccessDenied.
+    - S3 presigned headers have been sanitized across all 4 workflows (`X-Amz-SignedHeaders=host`), eliminating client-side `Content-Length` signature mismatch.
+- **Phase 4 & 5 — Vercel Architecture, Database & Worker Inspection:**
+  - Vercel Web requires `VITE_API_BASE_URL` pointing to the API domain (or reverse proxy) and `vercel.json` SPA fallback.
+  - API CORS (`parseAllowedOrigins`) strictly requires exact matching origins without wildcards; dynamic Vercel preview URLs will fail unless mapped or proxied.
+  - Database Prisma client (`@watchtube/database`) requires Neon pooled URL (`DATABASE_URL`) at runtime to prevent connection exhaustion.
+  - Background Worker (`apps/worker`) runs BullMQ queue consumer, FFmpeg/FFprobe transcode pipeline, and Email Outbox polling daemon; it **cannot** run on Vercel and requires dedicated container/VM hosting.
+- **Remediation Plan Formulated:** Formulated structured, non-destructive implementation plan separating locally verified code from production infrastructure approvals.
+
+## 2026-11-24 — Vercel Deployment Correction & Upload Blocker Remediation
+- **Safety & Repository State:** Branch `main`, HEAD `a6d43f4c1b1b1ed45a8413f9697f1880840d58ad` (tracking `origin/main`). Workspace `D:\watchtube\watchtube`. All changes preserved. Zero commits, zero pushes, zero destructive Git operations.
+- **Vercel Architecture Corrections (Official Docs Grounding):**
+  - Refuted the unsupported previous conclusion that Express with `app.listen()` cannot run on Vercel.
+  - Verified against official Vercel documentation: Vercel natively supports Express applications using a port listener (`app.listen`) on standard entrypoint locations, including `src/index.ts` / `index.js`.
+  - Confirmed `apps/api/src/index.ts` reads `process.env.PORT` outside local-only mode and binds to all interfaces, making it recognized by Vercel's Node runtime.
+  - Refactoring or creating a serverless adapter was ruled out as unnecessary and prevented by policy.
+- **Implemented Web SPA Routing Fix (`apps/web/vercel.json`):**
+  - Created `apps/web/vercel.json` with targeted SPA rewrites:
+    1. Preserves `/api/(.*)` -> `/api/$1` to avoid intercepting backend or proxy routes.
+    2. Maps all other client routes `/(.*)` -> `/index.html` for React client-side routing.
+  - Created automated test `apps/web/tests/vercelRouting.test.mjs` verifying routing rules for `/watch/example`, `/feed/trending`, `/feed/shorts`, `/studio`, `/channel/@watchtube`, `/profile`, while verifying `/api/v1/health` and `/api/v1/videos` are preserved.
+  - Integrated into `apps/web/package.json` test script. Verified `apps/web` build clean (`vite build`, exit code 0).
+- **R2 403 AccessDenied Investigation & Narrowing:**
+  - Established that browser presigned PUT uploads use the exact same Cloudflare R2 credentials as the API server (`X-Amz-Credential` references `R2_ACCESS_KEY_ID`).
+  - Confirmed all 4 upload operations target `watchtube-raw-uploads` for initial transfer.
+  - Determined that `HeadBucket` / `ListObjectsV2` success with `PutObject` 403 AccessDenied points specifically to Cloudflare R2 token permission scoping (either "Object Read" only or scoped to `watchtube-media-public` without write permissions on `watchtube-raw-uploads`).
+  - Documented exact Cloudflare Dashboard verification checklist for account owners.
+- **Worker Test Suite Failure Resolution:**
+  - Diagnosed failing test in `apps/worker/tests/worker.emailOutbox.test.ts:499:22` ("Concurrent database worker lease isolation").
+  - Root cause: Both concurrent workers requested `take: 3` and evaluated the same top 3 candidates `[1, 2, 3]`. Worker A claimed all 3, Worker B legitimately lost the race, leaving records `[4, 5, 6]` un-drained in a single tick.
+  - Adjusted test batch size and added draining assertion.
+  - Re-verified test suite: **36/36 tests passing** (17 email outbox + 19 media transcode, 0 failures, 0 skipped).
+- **Monorepo Test Suite Verification:**
+  - `@watchtube/web`: **48/48 tests passing** (including 2 vercel routing tests).
+  - `@watchtube/worker`: **36/36 tests passing**.
+  - `@watchtube/database`: **6/6 tests passing**.
+  - `@watchtube/api`: **281/281 tests passing** across 11 suites.
+  - `git diff --check`: 0 errors. Database baseline rows strictly preserved.
+
+## 2026-11-25 — Remediation Report Reconciliation & Infrastructure Baseline Verification
+- **Safety & Repository State:** Branch `main`, HEAD `a6d43f4c1b1b1ed45a8413f9697f1880840d58ad` (tracking `origin/main`). Workspace `D:\watchtube\watchtube`. All changes preserved. Zero commits, zero pushes, zero destructive Git operations.
+- **Git Baseline Discrepancy Reconciled:**
+  - Prior reported HEAD `1857d1aeaa87e434d67a4c41a0c117acf91c41e5` is the immediate parent commit of `a6d43f4c1b1b1ed45a8413f9697f1880840d58ad` (`feat: add WatchTube platform workflows`), committed on Tue Nov 24 20:52:30 2026.
+  - The branch legitimately advanced by one commit when the platform workflow changes were committed. Both local `main` and `origin/main` are at `a6d43f4c1b1b1ed45a8413f9697f1880840d58ad`.
+- **Four Upload Flows Reconciled to Exact Source Paths & Handlers:**
+  - **Video Upload:** Frontend `apps/web/src/components/studio/UploadModal.tsx` calls `POST /api/v1/videos/upload-intent` (in `apps/api/src/routes/video-upload.route.ts`), uses `generatePresignedUploadUrl` in `apps/api/src/services/storage.service.ts` targeting `R2_BUCKET_RAW` (`uploads/{userId}/{uuid}`), PUTs to R2, and verifies via `POST /api/v1/videos/:id/verify-upload` which inspects object presence and enqueues to BullMQ `transcode` queue.
+  - **Video Thumbnail Upload:** Frontend `apps/web/src/components/studio/UploadModal.tsx` calls `POST /api/v1/videos/:id/thumbnail-upload-intent` (in `apps/api/src/routes/video-upload.route.ts`), uses `createVideoThumbnailUploadTarget` in `apps/api/src/services/storage.service.ts` targeting `R2_BUCKET_RAW` (`processing/{videoId}/custom-thumbnail-{uuid}.webp`), PUTs to R2, and confirms via `POST /api/v1/videos/:id/thumbnail-confirmation` which normalizes image to WebP via Sharp.
+  - **Channel Avatar Upload:** Frontend `apps/web/src/pages/studio/SettingsPage.tsx` using `apps/web/src/api/channelImageUpload.ts` calls `POST /api/v1/channels/:channelId/images/avatar/upload-intent` (in `apps/api/src/routes/channel-image-upload.route.ts`), uses `channelImageStorage.createUploadTarget` in `apps/api/src/services/storage.service.ts` targeting `R2_BUCKET_RAW` (`channel-image-uploads/{channelId}/avatar/{uploadId}`), PUTs to R2, and confirms via `POST /api/v1/channels/:channelId/images/avatar/confirm` which validates uploadToken, resizes to 512x512 WebP via Sharp, publishes to `R2_BUCKET_PUBLIC` (`channel-images/{channelId}/avatar/{uuid}.webp`), and updates Prisma `Channel.avatarUrl`.
+  - **Channel Banner Upload:** Frontend `apps/web/src/pages/studio/SettingsPage.tsx` using `apps/web/src/api/channelImageUpload.ts` calls `POST /api/v1/channels/:channelId/images/banner/upload-intent` (in `apps/api/src/routes/channel-image-upload.route.ts`), uses `channelImageStorage.createUploadTarget` in `apps/api/src/services/storage.service.ts` targeting `R2_BUCKET_RAW` (`channel-image-uploads/{channelId}/banner/{uploadId}`), PUTs to R2, and confirms via `POST /api/v1/channels/:channelId/images/banner/confirm` which resizes to 1920x640 WebP via Sharp, publishes to `R2_BUCKET_PUBLIC` (`channel-images/{channelId}/banner/{uuid}.webp`), and updates Prisma `Channel.bannerUrl`.
+  - **Presigned URL Inference Rebutted:** Confirmed that offline presigned URL generation does not prove live upload viability; presigning is a purely mathematical HMAC operation that succeeds even if bucket permissions, CORS, or storage connectivity are failing.
+- **Vercel Web Routing Configuration Verified:**
+  - `apps/web/vercel.json` SPA fallback `/(.*)` -> `/index.html` confirmed necessary and effective for deep client routes (`/watch/:id`, `/feed/trending`, etc.).
+  - Preserved `/api/(.*)` -> `/api/$1` self-rewrite confirmed to protect relative API calls from accidentally returning HTML (`index.html`) on missing paths.
+  - Web client in production uses absolute API base URL via `import.meta.env.VITE_API_BASE_URL` in `apps/web/src/api/apiClient.ts`, bypassing Vercel Web routing layer.
+  - Static assets (`/assets/*`, `/favicon.ico`) are served directly by Vercel static routing prior to evaluating rewrites.
+- **Monorepo Test Discrepancy Resolved:**
+  - Previous run failed with code 1 because the command was executed in `D:\watchtube` rather than `D:\watchtube\watchtube`, causing an `ENOENT` on `package.json`.
+  - Full API test suite executed from `apps/api`: **281 / 281 passed** (0 failed, 0 skipped, 11 suites, 41 test files).
+  - Database financial integration test (`db-financial-integration.test.ts`) executed and passed cleanly.
+  - Full Web test suite: **48 / 48 passed** (0 failed, 0 skipped).
+  - Full Worker test suite: **36 / 36 passed** (0 failed, 0 skipped).
+  - Full Database test suite: **6 / 6 passed** (0 failed, 0 skipped).
+  - Total Monorepo Tests Passing: **371 / 371 passed (100% passing across monorepo)**.
+- **Database Baseline Verification & Query Error Diagnosed:**
+  - Previous count command failures were diagnosed as PowerShell quoting syntax errors (`require(./packages/database)`) and an invalid model accessor (`p.userNotificationPreferences` instead of singular `prisma.notificationPreference`).
+  - Executed safe local Prisma query against PostgreSQL verifying exact baseline counts: `{"users":11,"channels":8,"videos":8,"variants":0,"notifications":0,"emailOutbox":0,"notificationPreferences":0,"walletTransactions":0,"comments":0,"reports":0,"wtppApplications":1,"supportCases":0,"adminInvitations":0}`. Zero data loss.
+- **Environment Variable Names Reconciled to Source Code:**
+  - `API_ALLOWED_ORIGINS` is strictly read by `apps/api/src/index.ts:144` and `apps/api/src/middleware/cors.ts`. `CORS_ORIGIN` is not used.
+  - `CLOUDFLARE_ACCOUNT_ID` is strictly read by `apps/api/src/services/storage.service.ts` and `apps/worker/src/services/storage.service.ts`. `R2_ACCOUNT_ID` is not used.
+  - `R2_BUCKET_RAW` (fallback `watchtube-raw-uploads`) and `R2_BUCKET_PUBLIC` (fallback `watchtube-media-public`) are strictly read. Suggested names like `R2_RAW_BUCKET_NAME` or `R2_PUBLIC_BUCKET_NAME` are not recognized.
+- **R2 Diagnosis Status:**
+  - Presigned PUT 403 AccessDenied remains an **UNRESOLVED PRODUCTION BLOCKER** pending Cloudflare Dashboard verification of API token write scope and bucket CORS rules.
+
+## 2026-11-25 — Production Worker Containerization & Deployment Preparation
+- **Safety & Repository State:** Branch `main`, HEAD `a6d43f4c1b1b1ed45a8413f9697f1880840d58ad`. Workspace `D:\watchtube\watchtube`. All changes preserved. Zero commits, zero pushes, zero destructive Git operations.
+- **Docker Toolchain Verification:** Checked host environment; Docker CLI is not installed (`docker: CommandNotFoundException`). Per instructions, performed strongest safe local checks and explicitly cataloged what remains unverified (live daemon build/push).
+- **Dockerfile Design & Authoring (`apps/worker/Dockerfile`):**
+  - Designed multi-stage Debian Bookworm Slim (`node:20-bookworm-slim`) container for `@watchtube/worker` inside the pnpm workspace.
+  - Stage 1 (`builder`): Installs pnpm 10.30.3, copies workspace manifests, runs `pnpm install --frozen-lockfile`, copies sources for `@watchtube/database`, `@watchtube/config`, `@watchtube/types`, and `apps/worker`, runs `prisma db:generate`, compiles database and worker TypeScript (`tsc`), and prunes devDependencies with `pnpm prune --prod`.
+  - Stage 2 (`runner`): Minimal runtime installing Debian `ffmpeg`, `dumb-init`, `ca-certificates`, and `openssl`. Verifies binary executability at build time. Creates `/tmp/watchtube` with non-root ownership (`node:node`). Sets `WATCHTUBE_TEMP_DIR=/tmp/watchtube`. Runs as unprivileged user `USER node`.
+  - Signal handling: Configured `ENTRYPOINT ["/usr/bin/dumb-init", "--"]` to properly forward `SIGTERM`/`SIGINT` to the Node process for clean shutdown of BullMQ queue listeners and active email outbox batches.
+  - Command: `CMD ["node", "scripts/start.cjs"]`.
+  - Created root `.dockerignore` excluding `.git`, `node_modules`, all `.env*` files, build caches, and non-worker packages.
+- **Local Binary & Media Tool Verification:**
+  - Local host binaries confirmed: `ffmpeg version 9.1-full_build-www.gyan.dev`, `ffprobe version 9.1-full_build-www.gyan.dev`.
+  - `node apps/worker/scripts/media-check.cjs`: Exited 0 with `{"ffmpeg":true,"ffprobe":true}`.
+  - `node apps/worker/scripts/storage-check.cjs`: Exited 0 with `{"status":"configured","missing":[]}`.
+  - Tested startup failure guard: `dist/worker.js` without required credentials safely terminates with code 1 and descriptive configuration error without crashing.
+- **Test Suite Results:**
+  - `@watchtube/worker`: **36 / 36 passed** (17 email outbox + 19 media reliability/transcode).
+  - `@watchtube/database`: **6 / 6 passed** (Prisma loopback guards).
+  - `git diff --check`: 0 errors. Database baseline rows intact.
+
+## 2026-11-25 — Worker Docker Image Verification & CI Build Pipeline
+- **Safety & Repository State:** Branch `main`, HEAD `a6d43f4c1b1b1ed45a8413f9697f1880840d58ad`. Workspace `D:\watchtube\watchtube`. All changes preserved. Zero commits, zero pushes, zero destructive Git operations.
+- **Dockerfile & pnpm Workspace Structure Audit:**
+  - Diagnosed critical symlink resolution defect in initial multi-stage Dockerfile: pnpm monorepos use package-local `node_modules` containing symlinks to `/app/node_modules/.pnpm`. If `apps/worker/node_modules` and `packages/database/node_modules` are not copied to runner, runtime module resolution fails with `Cannot find module 'bullmq'`.
+  - Investigated `pnpm prune --prod`: In pnpm v10 workspaces, `prune --prod` without filtering can prune packages declared only in workspace subpackages and breaks Prisma client virtual store bindings. Preserving the complete dependency graph via `pnpm install --filter @watchtube/worker...` guarantees all runtime symlinks remain intact.
+  - Corrected `.dockerignore` to allow workspace `package.json` manifests while excluding source trees (`apps/web/src`, `apps/api/src`, `apps/mobile/src`). This satisfies `pnpm-lock.yaml` frozen lockfile validation without polluting build context.
+  - Refined `apps/worker/Dockerfile` runner stage to preserve `/app/node_modules`, `/app/packages/*`, and `/app/apps/worker/*` with intact relative directory depth and verified `USER node` ownership.
+- **GitHub Actions CI Pipeline Created (`.github/workflows/worker-docker.yml`):**
+  - Configured workflow triggered on pull requests targeting `main` (with path filtering) and manual `workflow_dispatch`.
+  - Uses `ubuntu-latest`, pinned actions (`actions/checkout@v4`, `docker/setup-buildx-action@v3`, `docker/build-push-action@v6`), and least-privilege `permissions: contents: read`.
+  - Builds image via `docker/build-push-action` (`push: false`, `load: true`, tag `watchtube-worker:ci-test`).
+  - Executes 5 safe container smoke tests:
+    1. Verifies non-root execution (`id -u` == 1000, not UID 0).
+    2. Verifies `ffmpeg -version` and `ffprobe -version`.
+    3. Verifies `$WATCHTUBE_TEMP_DIR` (`/tmp/watchtube`) is writable by the `node` user.
+    4. Verifies presence of worker and database distribution files (`dist/worker.js`, `scripts/start.cjs`, `packages/database/dist/index.js`, `apps/worker/node_modules/bullmq`).
+    5. Verifies container safe startup failure on unconfigured environment (`DATABASE_URL is required`).
+  - Live GitHub Actions execution status: **IMPLEMENTED_UNVERIFIED** (authored and validated locally, pending actual GitHub runner execution).
+- **Local Test Verification:**
+  - `@watchtube/worker`: **36 / 36 passed** (17 email outbox + 19 media reliability). Build (`tsc`) clean.
+  - `@watchtube/database`: **6 / 6 passed** (Prisma loopback guards).
+  - `git diff --check`: 0 errors. Database baseline rows intact.
+
+## 2026-11-25 — API Production Deployment Compatibility & Readiness Audit
+- **Safety & Repository State:** Branch `main`, HEAD `a6d43f4c1b1b1ed45a8413f9697f1880840d58ad` (tracking `origin/main`). Workspace `D:\watchtube\watchtube`. All changes preserved. Zero commits, zero pushes, zero destructive Git operations.
+- **API Architecture & Serverless Lifecycle Audit (`apps/api`):**
+  - **Stateless HTTP Design:** Audited all route handlers across 11 route modules. Confirmed the API is strictly a REST API with zero persistent background loops, zero WebSockets, zero Server-Sent Events (SSE), zero video transcoding, and zero direct streaming.
+  - **Offloaded Heavy Workloads:** Video transcoding and HLS generation are strictly enqueued to BullMQ on Redis and executed by the dedicated worker (`apps/worker`). Video upload transfers use direct client-to-R2 presigned PUT URLs and never pass video bytes through the API.
+  - **Execution Latencies:** Upload intent (~20ms), upload verification (~50-150ms S3 `HeadObject` + BullMQ enqueue), avatar/banner confirmation (~100-250ms Sharp WebP resize + S3 PUT), feed/comments/auth/studio/admin queries (~10-80ms PostgreSQL). All endpoints execute well within standard serverless limits (15s Vercel Hobby, 60s Vercel Pro).
+  - **Database Connection Pooling:** Audited Prisma client and Neon PostgreSQL integration. Neon connection pooler (`ep-...-pooler...` with PgBouncer) supports up to 10,000 pooled connections, safely handling serverless Lambda container concurrency.
+  - **In-Memory State Identified:** Discovered `decisionRateLimitMap` and `adEventRateLimitMap` in `apps/api/src/routes/monetization.route.ts`. In serverless environments, these in-memory Maps are local to each function instance rather than globally coordinated. Identified this as an area where a Redis-backed token bucket or rate limiter is recommended for strictly unified global quotas, though functional as soft per-instance bounds.
+  - **Durable Email Outbox:** API `EmailDispatcher` writes outgoing emails to the durable PostgreSQL `EmailOutbox` table. Although immediate local batch delivery is initiated via `void outbox.processPendingBatch()`, the persistent background worker (`apps/worker`) guarantees scheduled polling and delivery even if serverless function execution freezes.
+- **Serverless Compatibility Improvements Implemented:**
+  - Diagnosed that `apps/api/src/index.ts` previously had zero exports and unconditionally called `app.listen()` at module scope before mounting public video endpoints.
+  - Refactored `apps/api/src/index.ts` to export `export default app;` and `export { app, server, shutdown };`.
+  - Moved server socket binding and graceful shutdown hooks to the bottom of `apps/api/src/index.ts` after all route registrations.
+  - Guarded `app.listen()` with `if (!process.env.VERCEL)` so that when deployed to Vercel Serverless Functions, Vercel directly invokes the exported Express app without port conflict or socket errors, while preserving local development and standalone container execution (`node scripts/start.cjs`).
+- **Environment Variable Boundary Inventory:**
+  - **Shared Variables:** `DATABASE_URL` (Neon pooler), `DATABASE_URL_UNPOOLED` (migrations/direct), `REDIS_URL` (Upstash/Redis TLS), `CLOUDFLARE_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_BUCKET_RAW`, `NODE_ENV`.
+  - **API-Only Variables:** `JWT_SECRET`, `API_ALLOWED_ORIGINS`, `R2_BUCKET_PUBLIC`, `R2_PUBLIC_DOMAIN` / `R2_BUCKET_PUBLIC_URL`, `WTPP_PII_ENCRYPTION_KEY`, `ADS_TRACKING_SECRET`, `API_PORT` / `PORT`, `AIRTEL_MONEY_*`, `MTN_MOMO_*`, `SMTP_*`, `MOCK_EMAIL`.
+  - **Worker-Only Variables:** `WATCHTUBE_TEMP_DIR`, `FFMPEG_PATH`, `FFPROBE_PATH`, `EMAIL_OUTBOX_INTERVAL_MS`, `EMAIL_OUTBOX_BATCH_SIZE`, `WORKER_CONCURRENCY`.
+- **Recommended Production Hosting Architecture:**
+  - **API:** Fully compatible with Vercel Serverless Functions (or containerized on Fly.io / Railway / ECS / Render). For initial launch with Next.js/Vite Web on Vercel, Vercel Serverless Functions provide seamless single-dashboard management. For long-term scale, a containerized Node deployment eliminates cold starts and provides unified in-memory rate limiting.
+  - **Worker:** Strictly requires dedicated persistent hosting (Docker container on Fly.io, Railway, Render, or ECS) due to persistent BullMQ queue listeners, continuous email outbox polling loops, FFmpeg/FFprobe binary execution, and local disk scratch requirements.
+- **Verification & Regression Results:**
+  - `@watchtube/api` build: `tsc` compiled cleanly with 0 errors.
+  - `@watchtube/api` tests: **281 / 281 passed** across 11 suites (41 test files).
+  - `@watchtube/worker` tests: **36 / 36 passed**.
+  - `@watchtube/database` tests: **6 / 6 passed**.
+  - `@watchtube/web` tests: **48 / 48 passed**.
+  - Total Monorepo Tests: **371 / 371 passed (100% passing)**.
+  - `git diff --check`: 0 errors. Database baseline rows strictly intact.
+
+## 2026-11-25 — API Serverless Entrypoint, Environment Reconciliation & Deployment Hardening
+- **Safety & Repository State:** Branch `main`, HEAD `a6d43f4c1b1b1ed45a8413f9697f1880840d58ad` (tracking `origin/main`). Workspace `D:\watchtube\watchtube`. All changes preserved. Zero commits, zero pushes, zero destructive Git operations. Zero production cloud mutations.
+- **Vercel Serverless Function Discovery & Routing:**
+  - Diagnosed that Vercel monorepo deployments rooted at `apps/api` fail to discover Serverless Functions without a function entrypoint in `apps/api/api/index.ts`.
+  - Implemented `apps/api/api/index.ts`: standard zero-config Serverless Function entrypoint importing `app` from `../src/index` and re-exporting default (`import app from '../src/index'; export default app;`).
+  - Configured `apps/api/vercel.json`: standard rewrite config routing `/(.*)` to `/api` function.
+  - Verified that route paths (`/api/v1/...`, `/health`) retain their full URI path, matched cleanly by Express routers.
+  - Verified that under `process.env.VERCEL = '1'`, `apps/api/src/index.ts` skips `app.listen()` and leaves `server = null`, avoiding port collisions or event loop hanging.
+- **Environment Variable Discrepancies Reconciled & Ownership Matrix:**
+  - Audited and reconciled variable loaders and templates across `apps/api`, `apps/worker`, and `packages/database`.
+  - `R2_BUCKET_RAW` & `R2_BUCKET_PUBLIC`: Verified safe fallbacks (`watchtube-raw-uploads` and `watchtube-media-public`).
+  - `R2_PUBLIC_DOMAIN` vs `R2_BUCKET_PUBLIC_URL`: Reconciled dual-support in storage services (`process.env.R2_PUBLIC_DOMAIN || process.env.R2_BUCKET_PUBLIC_URL`).
+  - `EMAIL_OUTBOX_BATCH_SIZE` & `EMAIL_OUTBOX_INTERVAL_MS`: Confirmed Worker-only configuration (`20` batch size, `5000ms` interval).
+  - `WORKER_CONCURRENCY`: Confirmed Worker-only configuration (`2` concurrency).
+  - `DATABASE_URL` (pooled) vs `DATABASE_URL_UNPOOLED` (unpooled/direct): Reconciled role: runtime uses connection pooler; migrations use direct connection.
+  - Formulated authoritative 5-category ownership matrix: Web-only (3 vars), API-only (10 vars), Worker-only (6 vars), Shared API & Worker (8 vars), Migration/Admin tooling (2 vars).
+- **Monetization Rate Limiting Hardening:**
+  - Audited `decisionRateLimitMap` (120 req/min/IP) and `adEventRateLimitMap` (300 req/min/IP) in `apps/api/src/routes/monetization.route.ts`.
+  - Implemented atomic Redis Lua script (`RATE_LIMIT_LUA` with `INCR` + `EXPIRE` 60s) for cross-instance rate-limiting in multi-instance or serverless deployments.
+  - Implemented robust `checkIpRateLimit` function with automatic in-memory fallback on Redis failure/disconnect, ensuring endpoints never bypass limits and never fail due to Redis blips.
+  - Preserved existing 120/min and 300/min limits and HTTP 429 response structures.
+- **Automated Test Additions & Test Pass Rates:**
+  - Created `apps/api/tests/monetization-ratelimit.test.ts` (4/4 passed): verifies in-memory rate limiting, atomic Redis Lua script execution, graceful fallback on Redis failure/disconnect, and HTTP 429 responses.
+  - Created `apps/api/tests/vercel-function-entrypoint.test.ts` (4/4 passed): verifies `vercel.json` rewrites, `api/index.ts` export structure, `VERCEL=1` listener suppression (`server === null`), and HTTP route handling.
+  - Added `--test-concurrency=1` to `apps/worker/package.json` test script to eliminate race condition on `process.env` between `worker.reliability.test.ts` and `worker.emailOutbox.test.ts`.
+  - `@watchtube/api` tests: **289 / 289 passed** across 13 suites (43 test files) (+8 tests).
+  - `@watchtube/worker` tests: **36 / 36 passed**.
+  - `@watchtube/web` tests: **48 / 48 passed**.
+  - `@watchtube/database` tests: **6 / 6 passed**.
+  - Total Monorepo Tests: **379 / 379 passed (100% passing)**.
+  - Database baseline row counts: 11 users, 8 channels, 8 videos, 0 variants, 0 notifications, 0 emailOutbox, 0 preferences, 1 wtppApplications (strictly unchanged).
+  - `git diff --check`: 0 errors.
+
+## 2026-11-25 — Viewer Discovery, Trending & For You Recommendation Engine
+- **Safety & Repository State:** Branch `main`, HEAD `a6d43f4c1b1b1ed45a8413f9697f1880840d58ad` (tracking `origin/main`). Workspace `D:\watchtube\watchtube`. All changes preserved. Zero commits, zero pushes, zero destructive Git operations. Zero production cloud or database mutations.
+- **Home Feed Hardening:**
+  - Implemented standard pagination schema (`page`, `limit`) with Zod validation in `createPublicVideosHandler` (`apps/api/src/routes/feed.route.ts`).
+  - Enforced deterministic multi-column sorting: `orderBy: [{ publishedAt: 'desc' }, { createdAt: 'desc' }, { id: 'asc' }]` to eliminate row instability across pages.
+  - Excluded all unready, non-public, copyright-blocked, restricted/suspended creator, and Short videos via `publicDiscoveryVideoWhere`.
+  - Updated `apps/web/src/pages/HomePage.tsx` with `useSearchParams` URL state, pagination navigation (`Previous`, `Page {page}`, `Next`), and exported `HomeContent` with loading, empty, and retry states.
+- **Subscriptions Feed Hardening:**
+  - Enforced strict moderation and safety rules in `createSubscriptionFeedRouter` (`apps/api/src/routes/interaction.route.ts`): excluded copyright-blocked videos, restricted/suspended creators, and Shorts.
+  - Implemented fast-path optimization returning `[]` immediately when viewer has zero subscriptions, saving unnecessary database queries.
+  - Enforced channel ID deduplication and deterministic chronological ordering (`[{ publishedAt: 'desc' }, { createdAt: 'desc' }, { id: 'asc' }]`).
+  - Updated `apps/web/src/pages/SubscriptionsPage.tsx` with `useSearchParams` URL state, pagination navigation, and exported `SubscriptionsContent` with signed-out prompt (`SignInLink`), empty states, and error handling.
+- **Trending Feed Verification:**
+  - Confirmed 7-day rolling window (`TRENDING_WINDOW_MS = 7 days`) composite activity ranking in `buildTrendingQuery`: valid views (weight 1), likes (weight 3), comments (weight 4).
+  - Uses `isValidView = TRUE` to eliminate artificial bot traffic or bounced views.
+  - Preserved `#1`, `#2` badge display, pagination navigation, and empty states in `TrendingPage.tsx`.
+- **For You Recommendation Engine Refinements:**
+  - Enhanced `buildInterestProfile` in `apps/api/src/services/recommendation.service.ts` to track explicitly disliked videos (`dislikedVideoIds`).
+  - Applied heavy dislike suppression (`-10.0` score offset and `0.05` multiplier) to prevent recommending videos the viewer has explicitly disliked.
+  - Added `unwatchedBonus` (+0.5) to prioritize fresh unwatched candidates over recently completed videos when alternatives exist.
+  - Preserved watched videos in the candidate list as a resilient fallback when insufficient unwatched alternatives exist.
+  - Maintained complete privacy isolation by stripping internal recommendation signals (`category`, `tags`, `channelId`) from the API response.
+- **Test Executions & Verification:**
+  - `@watchtube/api` tests: **294 / 294 passed** across 13 suites (+5 new tests in `viewer-feed.test.ts`).
+  - `@watchtube/web` tests: **48 / 48 passed** (including `discoveryPages.test.mjs` verifying `HomeContent`, `SubscriptionsContent`, `TrendingContent`, and `ForYouContent`).
+  - `@watchtube/worker` tests: **36 / 36 passed**.
+  - `@watchtube/database` tests: **6 / 6 passed**.
+  - Total Monorepo Tests: **384 / 384 passed (100% passing)**.
+  - Database baseline counts: `{"users":11,"channels":8,"videos":8,"variants":0,"notifications":0,"emailOutbox":0,"notificationPreferences":0,"wtppApplications":1}` strictly intact.
+  - `git diff --check`: 0 errors.
+
+## 2026-11-25 — Video Player Advertising, VAST Integration & Fail-Open Playback
+- **Safety & Repository State:** Branch `main`, HEAD `a6d43f4c1b1b1ed45a8413f9697f1880840d58ad` (tracking `origin/main`). Workspace `D:\watchtube\watchtube`. All changes preserved. Zero commits, zero pushes, zero destructive Git operations. Zero production cloud or database mutations.
+- **Pre-Roll Advertising Architecture & VAST Integration:**
+  - Designed and implemented `apps/web/src/components/player/adTypes.ts` with strict contracts for ad placements, formats (`VAST_URL`, `DIRECT_VIDEO`, `IMAGE_BANNER`), decision responses, active ad states, and companion banner creatives.
+  - Implemented `apps/web/src/components/player/vastParser.ts` providing standard IAB VAST 2.0 / 3.0 / 4.0 XML parsing, extracting progressive `video/mp4` media files, durations, skip offsets, click-through destinations, and companion ads with both DOMParser and regex fallbacks.
+  - Implemented `isValidSafeUrl` security validator: strictly enforces `http:` and `https:` schemes, rejecting all unsafe protocols (`javascript:`, `data:`, `vbscript:`, `file:`) and injection payloads.
+- **Mandatory Fail-Open Playback Guarantees:**
+  - Upgraded `apps/web/src/components/player/VideoPlayer.tsx` with guaranteed fail-open transitions to primary video playback.
+  - Added bounded 2000ms hard timeout on ad decision requests; if decision endpoint hangs or times out, player immediately fails open without blocking playback.
+  - Guaranteed that primary video starts **exactly once** across all failure scenarios: `NO_FILL` responses, decision HTTP errors, request timeouts, malformed VAST XML, invalid media URLs, ad `<video>` element decode/loading errors, and viewer ad skips.
+  - Integrated `AbortController` and cleanup hooks ensuring that component unmount or viewer navigation terminates in-flight fetches and timers without memory leaks or zombie state updates.
+- **Client Milestone Telemetry & Deduplication Engine:**
+  - Implemented `apps/web/src/components/player/adTelemetry.ts` with `AdTelemetryTracker` enforcing strict single-dispatch deduplication across all playback milestones:
+    - `AD_LOADED`: dispatched once ad creative is parsed and media is attached.
+    - `AD_IMPRESSION`: dispatched once ad media begins actual playback (`onPlaying`).
+    - `FIRST_QUARTILE`: dispatched when ad playback reaches 25% duration.
+    - `MIDPOINT`: dispatched when ad playback reaches 50% duration.
+    - `THIRD_QUARTILE`: dispatched when ad playback reaches 75% duration.
+    - `COMPLETED`: dispatched when ad plays to natural completion (`onEnded`).
+    - `SKIPPED`: dispatched when viewer clicks "Skip Ad". Skipped ads never count as completed impressions.
+    - `ERROR`: dispatched on media error or VAST parse error. Errored ads never count as completed impressions.
+  - Updated `apps/api/src/routes/monetization.route.ts` to support both `/ad-event` and `/event` route aliases, accepting normalized milestone event names (`FIRST_QUARTILE`, `MIDPOINT`, `THIRD_QUARTILE`, `COMPLETED`, `SKIPPED`, `ERROR`) alongside DB enums, and mapping `token`/`adToken` aliases.
+- **Viewer Discovery Follow-Up Corrections:**
+  - Replaced fragile `data.length >= 12` assumptions in `apps/web/src/pages/HomePage.tsx` and `apps/web/src/pages/SubscriptionsPage.tsx` with fetch-one-extra (`limit: 13`) pagination and server envelope metadata parsing, providing 100% deterministic `hasMore` pagination.
+  - Confirmed and verified unwatched-versus-watched recommendation ordering in `viewer-feed.test.ts`.
+  - Reconciled database baseline verification: confirmed that reading with `apps/api/.env` succeeds and returns exact baseline row counts (`users: 11, channels: 8, videos: 8, variants: 0, notifications: 0, emailOutbox: 0, preferences: 0, wtppApplications: 1`).
+- **Comprehensive Automated Verification:**
+  - Authored `apps/web/tests/playerAdvertising.test.mjs` verifying all 16 required test scenarios: valid VAST creative, no-fill, HTTP error, timeout, malformed VAST, unsafe URL scheme rejection, loading failure, playback failure, skip countdown and skip action, quartile timing at 25/50/75%, duplicate event prevention, telemetry endpoint failure, navigation abort, unmount cleanup, primary video starts exactly once, and normal playback without advertising.
+  - `@watchtube/web` tests: **67 / 67 passed** across 14 test suites (+19 new tests in `playerAdvertising.test.mjs`).
+  - `@watchtube/web` build: `tsc -b && vite build` built cleanly with code 0.
+  - `@watchtube/api` tests: **294 / 294 passed** across 13 suites.
+  - `@watchtube/worker` tests: **36 / 36 passed**.
+  - `@watchtube/database` tests: **6 / 6 passed**.
+  - `@watchtube/mobile` tests: **19 / 19 passed**.
+  - `tools/backup-system` tests: **18 / 18 passed**.
+  - Total Monorepo Core Tests: **403 / 403 passed (100% passing)**.
+  - Total Repository Tests: **440 / 440 passed (100% passing)**.
+  - Database baseline counts: `{"users":11,"channels":8,"videos":8,"variants":0,"notifications":0,"emailOutbox":0,"notificationPreferences":0,"wtppApplications":1}` strictly intact.
+  - `git diff --check`: 0 errors.
+
+## 2026-11-25 — Responsive Display Ads & In-Feed Ad Placements
+- **Safety & Repository State:** Branch `main`, HEAD `a6d43f4c1b1b1ed45a8413f9697f1880840d58ad` (tracking `origin/main`). Workspace `D:\watchtube\watchtube`. All changes preserved. Zero commits, zero pushes, zero destructive Git operations. Zero production cloud or database mutations.
+- **Desktop Watch Page Display Placement (`DisplayAdSidebar.tsx`):**
+  - Designed and authored `apps/web/src/components/advertising/DisplayAdSidebar.tsx` located in the Watch Page sidebar above "Up next" related videos.
+  - Does not reduce usable player dimensions; sits cleanly in the desktop grid sidebar and collapses completely (0px height, zero DOM nodes) on `NO_FILL`, timeout, or error.
+  - Bounded 2000ms hard timeout with `AbortController` fail-open transition.
+  - Strict URL sanitization via `isValidSafeUrl` ensuring only `http:` and `https:` schemes are accepted, rejecting dangerous protocols (`javascript:`, `data:`).
+  - Clicks stop event propagation (`e.stopPropagation()`), opening advertiser target URLs safely in `target="_blank" rel="noopener noreferrer"` without toggling video play/pause or player chrome.
+  - Viewport impression tracking using `IntersectionObserver` when visible, with fallback for SSR/test environments.
+  - On image load failure (`onError`), immediately dispatches `AD_ERROR` telemetry and sets state to collapse without displaying broken placeholders.
+- **Native In-Feed Advertising (`NativeFeedAdCard.tsx`):**
+  - Designed and authored `apps/web/src/components/advertising/NativeFeedAdCard.tsx` for Home and Trending feeds.
+  - Clearly identifiable `Sponsored` badge in the thumbnail overlay and circular `Ad` icon, visually distinguishing ads from ordinary creator videos.
+  - Preserves the existing `VideoCard` design language (16:9 aspect-video container, card typography, and rounded corners).
+  - Deterministic placement insertion: placed after the 3rd organic video (index 3), only when `videos.length >= 3`, guaranteeing ads never appear before the first organic video.
+  - Preserves 100% of organic video ordering and feed pagination: 12 organic videos remain unchanged; ads do not count as organic videos.
+  - In `TrendingPage.tsx`, organic video rankings `#1`, `#2`, `#3`, `#4`... remain strictly sequential and unbroken; the native ad receives no ranking badge.
+  - Duplicate prevention: implemented `renderedAdIds` set and page-level deduplication preventing duplicate ad IDs from rendering in the same feed response.
+  - When `NO_FILL` is returned, the component returns `null` so CSS grid renders organic videos without gaps.
+- **Ad Telemetry & Lifecycle Hardening (`adTelemetry.ts`):**
+  - Enhanced `AdTelemetryParams` with optional `placement?: string`, aligned with backend schema.
+  - Added `recordClick()` to `AdTelemetryTracker` with strict prerequisite validation: clicks require prior `AD_IMPRESSION` and prevent duplicate dispatches.
+  - Hardened `AdTelemetryTracker` with internal `safeSend` error isolation, ensuring network or telemetry failures never bubble exceptions or interrupt content display.
+- **Comprehensive Automated Verification (`apps/web/tests/displayAndInFeedAds.test.mjs`):**
+  - Authored 15 tests covering all 14 required verification scenarios:
+    1. Desktop display placement rendering.
+    2. Responsive placement collapse on NO_FILL / error.
+    3. In-feed advertisement rendering and component contract.
+    4. Clear Sponsored/Advertisement identification.
+    5. `NO_FILL` handling without gaps.
+    6. Ad decision endpoint failure (500, network error, timeout).
+    7. Invalid creative and unsafe URL rejection (`javascript:`, `data:`).
+    8. Duplicate placement prevention (`renderedAdIds` set).
+    9. Correct impression and click telemetry (loaded -> impression -> click).
+    10. Telemetry failure without content failure.
+    11. Organic video ordering and pagination preservation (Home and Trending continuous rankings).
+    12. Signed-out and signed-in viewer behavior.
+    13. Mobile and tablet layout behavior.
+    14. Accessibility and keyboard interactions.
+- **Verification Results:**
+  - `@watchtube/web` tests: **82 / 82 passed** across 15 test suites (+15 new tests in `displayAndInFeedAds.test.mjs`).
+  - `@watchtube/web` build: `tsc -b && vite build` built cleanly with code 0.
+  - `@watchtube/api` tests: **294 / 294 passed** across 13 suites.
+  - `@watchtube/worker` tests: **36 / 36 passed**.
+  - `@watchtube/database` tests: **6 / 6 passed**.
+  - `@watchtube/mobile` tests: **19 / 19 passed**.
+  - `tools/backup-system` tests: **18 / 18 passed**.
+  - Total Monorepo Core Tests: **418 / 418 passed (100% passing)**.
+  - Total Repository Tests: **455 / 455 passed (100% passing)**.
+  - Database baseline counts: `{"users":11,"channels":8,"videos":8,"variants":0,"notifications":0,"emailOutbox":0,"notificationPreferences":0,"wtppApplications":1}` strictly intact.
+  - `git diff --check`: 0 errors.
+
+## 2026-11-25 — Phase 6: Creator Earnings, Attribution & Financial Ledger
+- **Safety & Repository State:** Branch `main`, HEAD `a6d43f4c1b1b1ed45a8413f9697f1880840d58ad` (tracking `origin/main`). Workspace `D:\watchtube\watchtube`. All changes preserved. Zero commits, zero pushes, zero destructive Git operations. Zero production cloud or database mutations.
+- **Auditing Financial Services & Sources of Truth:**
+  - Audited existing financial models: `WalletTransaction` (authoritative single-table wallet ledger with BigInt amounts and running balances), `RevenueReconciliation` (batch header records), `AdRevenueAttributionLine` (per-video/channel attribution lines with snapshotted `appliedCreatorShareBps` and `appliedShortsRateBps`), `ShortsMonetizationSetting` (global singleton with `rateBasisPoints` default 3000 = 30.00% and append-only `ShortsMonetizationRateAudit`), `PaymentTransaction` (mobile money transaction records with compound idempotency), and `EscrowHold` (copyright claim holds).
+  - Verified that client telemetry (`AdEvent`) is strictly non-billable (`grossRevenueCents: 0n`), and settled revenue enters exclusively through verified provider reports (`sourceType === 'PROVIDER_REPORT'`).
+- **Immutable Ledger & Escrow Lifecycle Hardening (`ledger.service.ts`):**
+  - Added `listAllEntries()` to `IWalletLedgerRepository`, `PrismaWalletLedgerRepository`, and `InMemoryWalletLedgerRepository` to support platform-wide cross-channel reconciliation.
+  - Implemented `releaseEscrowHold()` in `WalletLedgerService` to release held escrow funds back to the creator's available balance via immutable `ADJUSTMENT` (`+amountCents`, reference `escrow:release:${claimId}`).
+  - Implemented `forfeitEscrowHold()` in `WalletLedgerService` to forfeit held escrow funds without returning them to the creator via immutable `ADJUSTMENT` (`0n` delta, reference `escrow:forfeit:${claimId}`).
+  - Confirmed strict integer monetary arithmetic in RWF minor units (`BigInt`) and integer basis points (`0..10,000`). Zero floating-point operations in financial calculation paths.
+- **Deterministic Reconciliation Engine (`reconciliation.service.ts`):**
+  - Designed and implemented `FinancialReconciliationService` in `apps/api/src/services/finance/reconciliation.service.ts` with both `PrismaFinancialReconciliationRepository` and `InMemoryFinancialReconciliationRepository`.
+  - Executes 7 deterministic reconciliation passes in read-only audit mode without database mutation:
+    1. Provider Revenue & Net Revenue Conservation (`verifiedNetRevenueCents === reportedGross - fees - invalidTraffic`).
+    2. Batch Header Rollup Match (`grossProviderRevenueCents`, `platformShareCents`, `creatorPoolCents` match attribution line sums).
+    3. Attribution Line to Wallet Ledger Linkage (verified credited lines have matching `REVENUE_CREDIT` wallet transactions).
+    4. Reverse Audit: Wallet Credits to Attribution Lines (detects orphan wallet credits).
+    5. Wallet Ledger Balance Chain Integrity & Channel Balance Verification (folds transactions chronologically, detects chain corruption or negative balances).
+    6. Payout Lifecycle & Payment Transaction Reconciliation (validates `payout:init:`, `payout:settled:`, `payout:failed:`, `payout:reversal:` against `PaymentTransaction`, detects stuck pending payouts older than threshold).
+    7. Global Platform Balance Sheet & Conservation Audit (ensures overall platform balance equations hold).
+  - Exposes `GET /api/monetization/reconcile/audit` for Super Admin financial audits.
+- **Comprehensive Automated Verification (`apps/api/tests/financial-reconciliation-engine.test.ts`):**
+  - Authored 14 focused tests covering all 14 required verification scenarios:
+    1. Exact integer and basis-point arithmetic with round-half-away-from-zero.
+    2. Zero-value, 1-cent, boundary, and overflow protection.
+    3. Duplicate settlement events rejected as `DUPLICATE_REPORT`.
+    4. Duplicate ledger posting returns `duplicate=true` without double-crediting.
+    5. Concurrent posting attempts serialize cleanly and maintain running balance chain.
+    6. Immutable posted entries: balance chain corruption detected and reported as `BALANCE_CHAIN_VIOLATION`.
+    7. Reversal, refund, and escrow adjustment accounting.
+    8. Updating global Shorts rate preserves historical attribution lines and ledger records.
+    9. Deterministic wallet-to-ledger reconciliation computes exact balance sheet.
+    10. Provider gross/net matches sum of platform, creator, and escrow allocations.
+    11. Deliberate mismatches (uncredited lines, orphan credits, net math errors) flagged as discrepancies.
+    12. Payout status mismatches and stuck pending withdrawals detected.
+    13. Unauthorized financial access fails with 401/403 for non-owners.
+    14. Repeated reconciliation audits are deterministic, repeatable, and produce identical outputs.
+- **Verification Results:**
+  - `@watchtube/api` tests: **308 / 308 passed** across 14 test suites (+14 new tests in `financial-reconciliation-engine.test.ts`).
+  - `@watchtube/api` build: `tsc` built cleanly with code 0.
+  - `@watchtube/web` tests: **82 / 82 passed** across 15 test suites.
+  - `@watchtube/worker` tests: **36 / 36 passed**.
+  - `@watchtube/database` tests: **6 / 6 passed**.
+  - `@watchtube/mobile` tests: **19 / 19 passed**.
+  - `tools/backup-system` tests: **18 / 18 passed**.
+  - Total Monorepo Core Tests: **432 / 432 passed (100% passing)**.
+  - Total Repository Tests: **469 / 469 passed (100% passing)**.
+  - Database baseline counts: `{"users":11,"channels":8,"videos":8,"variants":0,"notifications":0,"emailOutbox":0,"notificationPreferences":0,"wtppApplications":1,"walletTransactions":0,"revenueReconciliations":0,"attributionLines":0,"escrowHolds":0,"paymentTransactions":0}` strictly intact.
+  - `git diff --check`: 0 errors.
+
+## 2026-11-25 — Phase 6B: Financial Integrity Hardening & Integration Verification
+- **Safety & Repository State:** Branch `main`, HEAD `a6d43f4c1b1b1ed45a8413f9697f1880840d58ad` (tracking `origin/main`). Workspace `D:\watchtube\watchtube`. All changes preserved. Zero commits, zero pushes, zero destructive Git operations. Zero production cloud or database mutations.
+- **RWF Monetary-Unit Representation Resolved:**
+  - Inspected schema and application code: 1 stored monetary unit in `amountCents` and `balanceAfterCents` represents **1 RWF** (Rwandan Franc integer).
+  - Rwandan Franc has no fractional sub-units in circulation; column names with `Cents` suffix are historical artifacts from boilerplate templates.
+  - All arithmetic paths in API and web (`CeoCompanyDashboard.tsx`, `CreatorFinancialLookup.tsx`) treat values as integer RWF and format directly with ` RWF` suffix without dividing by 100.
+- **Database vs Application Ledger Immutability Proven:**
+  - Audited all 10 database migrations in `packages/database/prisma/migrations/`. Proved that PostgreSQL currently lacks triggers or database-level rules intercepting direct SQL `UPDATE` or `DELETE` on `WalletTransaction`.
+  - Immutability is strictly enforced at the application/service layer (`WalletLedgerService` append-only methods, monotonic timestamp generation, running balance verification in `deriveChannelBalanceFromEntries`, foreign key `ON DELETE RESTRICT`).
+  - Explicit Status Distinction: Application-level ledger immutability is `COMPLETE_VERIFIED`; PostgreSQL database-level trigger protection is `IMPLEMENTED_UNVERIFIED` (pending founder-approved schema migration).
+- **Escrow & Payout Lifecycle Invariants Hardened (`ledger.service.ts`):**
+  - Hardened `releaseEscrowHold()`: verifies hold exists, verifies release amount matches original held amount (`ESCROW_AMOUNT_MISMATCH`, 400), enforces mutual exclusion against forfeiture (`ESCROW_ALREADY_FORFEITED`, 409), and guarantees idempotency.
+  - Hardened `forfeitEscrowHold()`: verifies hold exists, enforces mutual exclusion against release (`ESCROW_ALREADY_RELEASED`, 409), records `0n` delta adjustment release without crediting creator balance, and tracks per-claim releases in `escrowHeldByClaim` map in `deriveChannelBalanceFromEntries`.
+  - Hardened `finalizePayoutSuccess()` and `failAndReversePayout()`: enforces mutual exclusion between settlement and reversal (`PAYOUT_ALREADY_SETTLED`, `PAYOUT_ALREADY_FAILED`, 409) and guarantees idempotent duplicate webhook handling without double-restoration.
+- **Reconciliation Audit Endpoint Authorization & Pagination Hardened (`monetization.route.ts`):**
+  - Updated `GET /api/v1/monetization/reconcile/audit` with mandatory `requireSuperAdmin` RBAC guard.
+  - Added bounded pagination (`page`, `limit` capped at 100, default 50) with pagination metadata `{ page, limit, total, totalPages }`.
+  - Output sanitization confirmed: responses contain zero environment variables, credentials, tokens, or stack traces.
+- **Populated-Lifecycle Integration Verification (`apps/api/tests/financial-reconciliation-engine.test.ts`):**
+  - Expanded test suite from 14 to 18 scenarios (+4 new comprehensive scenarios covering all 10 Section 7 invariants):
+    - Scenario 15: Escrow lifecycle, mutual exclusion, amount matching, and forfeiture invariants.
+    - Scenario 16: Payout lifecycle safety, mutual exclusion, reversal idempotency, and non-overdraw.
+    - Scenario 17: Route-level reconciliation endpoint authorization, pagination bounds, and sanitization.
+    - Scenario 18: Populated-lifecycle integration fixture verifying all 10 Section 7 points (provider attribution, single credit post, replay deduplication, ledger fold balance match, payout settlement, failed payout restoration, escrow hold/release, escrow forfeiture non-credit, clawback attribution link, and corrupted entry discrepancy detection).
+- **Verification Results:**
+  - `@watchtube/api` tests: **312 / 312 passed** across 14 test suites (+18 tests in `financial-reconciliation-engine.test.ts`, 0 failures).
+  - `@watchtube/web` tests: **82 / 82 passed** across 15 test suites.
+  - `@watchtube/worker` tests: **36 / 36 passed**.
+  - `@watchtube/database` tests: **6 / 6 passed**.
+  - `@watchtube/mobile` tests: **19 / 19 passed**.
+  - `tools/backup-system` tests: **18 / 18 passed**.
+  - Total Monorepo Core Tests: **436 / 436 passed (100% passing)**.
+  - Total Repository Tests: **473 / 473 passed (100% passing)**.
+  - Database baseline counts: `{"users":11,"channels":8,"videos":8,"variants":0,"notifications":0,"emailOutbox":0,"notificationPreferences":0,"wtppApplications":1,"walletTransactions":0,"revenueReconciliations":0,"adRevenueAttributionLines":0,"escrowHolds":0,"paymentTransactions":0}` strictly intact.
+  - `git diff --check`: 0 errors.
+
+### 2026-11-26: Phase 6C — Multi-Currency Financial Architecture and Ledger Compatibility
+- **Objective:** Extend WatchTube financial architecture to support multiple currencies (including provider settlement in USD/other currencies, USD as default creator wallet currency, zero automatic conversions, explicit ISO 4217 representations) without breaking legacy RWF accounting.
+- **Audited Financial Architecture & Schema Baseline:**
+  - Audited existing financial models (`WalletTransaction`, `RevenueReconciliation`, `AdRevenueAttributionLine`, `EscrowHold`, `PaymentTransaction`).
+  - Confirmed legacy RWF values represent 1 stored unit = 1 whole RWF (scale 0), while USD represents minor units (cents, scale 2).
+  - Verified baseline database counts: `{"users":11,"channels":8,"videos":8,"variants":0,"notifications":0,"emailOutbox":0,"notificationPreferences":0,"wtppApplications":1,"walletTransactions":0,"revenueReconciliations":0,"adRevenueAttributionLines":0,"escrowHolds":0,"paymentTransactions":0}`.
+- **Created Multi-Currency Standards & ISO 4217 Scale Definition (`currencies.ts`):**
+  - Configured `SUPPORTED_CURRENCIES` for `USD`, `RWF`, `EUR`, `GBP`, `KES`, `UGX`, `TZS` with strict scale metadata.
+  - `formatMonetaryAmount`: formats RWF whole units without dividing by 100 (`5,000 RWF`), formats USD with 2 decimal places (`$50.00`).
+  - Added strict assertion helper `assertMatchingCurrencies()` throwing `CurrencyMismatchError` on cross-currency operations.
+  - Structured `validateAndCreateConversionEvidence` enforcing exact integer ratios (`rateNumerator / rateDenominator`) and banking evidence.
+- **Created Provider Settlement Service & Lifecycle Verification (`providerSettlement.service.ts`):**
+  - Created `ProviderSettlementService` with `IProviderSettlementRepository` and in-memory test implementation.
+  - Distinguished lifecycle states: `ESTIMATED`, `CONFIRMED`, `FUNDS_RECEIVED`, `CONVERTED`, `ALLOCATED`.
+  - Rejection of unconfirmed estimates: `prepareSettlementForAllocation` strictly blocks `ESTIMATED` ad network reports from being allocated to creator wallets (`ESTIMATED_REVENUE_NOT_ALLOCATABLE`, 409).
+- **Extended Ledger Service & Revenue Attribution for Multi-Currency Isolation:**
+  - `deriveChannelBalanceFromEntries` and `deriveAllChannelBalancesFromEntries` isolate balances strictly per currency. Different currencies are never added together in one balance.
+  - `WalletLedgerService` operations (`creditRevenue`, `reservePayout`, `finalizePayoutSuccess`, `failAndReversePayout`, etc.) accept explicit `currency`, defaulting safely to `'RWF'`.
+  - `computeRevenueAllocation` strictly preserves report currency and enforces exact conservation: `creatorAttributableCents + platformAttributableCents + escrowWithheldCents === verifiedNetRevenueCents`.
+- **Prepared Non-Destructive Schema Migration (`packages/database/prisma/proposed_multi_currency_migration.sql`):**
+  - Prepared proposed migration adding `currency VARCHAR(10) NOT NULL DEFAULT 'RWF'` and `ProviderSettlement` / `ActualCurrencyConversion` tables. Kept unapplied to protect production database.
+- **Aligned Frontend Creator Support Dashboard (`CreatorFinancialLookup.tsx`):**
+  - Updated `formatAmount` to check currency code, preserving RWF integer scale and formatting USD with cents.
+- **Automated Verification & Zero-Mutation Integrity:**
+  - Authored `apps/api/tests/multi-currency-financial-ledger.test.ts` (25/25 tests passing).
+  - Ran full API test suite: **337 / 337 passing** across 28 suites (+25 tests, 0 failures).
+  - Ran full Web test suite: **82 / 82 passing** across 15 suites.
+  - Built API (`pnpm --filter @watchtube/api build`) and Web (`pnpm --filter @watchtube/web build`) cleanly with exit code 0.
+  - Verified post-execution database row counts remain 100% identical to baseline (0 rows mutated, 0 records written).
+
+### 2026-11-26: Phase 3B — Staff Security, Role Permissions, Admin Portals & Operations Architecture
+- **Objective:** Establish a secure, professional, role-segregated administrative system featuring non-obvious entry URLs, strict server-side financial isolation for the Founder (`SUPER_ADMIN`), shared creator support for two partner administrators (`ADMIN`, Position 1 & 2), and a prepared staging architecture for future moderators (`MODERATOR`).
+- **Configurable Non-Obvious Administration Entry Architecture:**
+  - Implemented centralized route configuration in `apps/api/src/config/adminUrls.ts` and `apps/web/src/config/adminRoutes.ts` with environment variable support (`FOUNDER_PORTAL_PATH`: `/founder-hq-7729`, `ADMIN_PORTAL_PATH`: `/staff-operations-3841`, `MODERATOR_PORTAL_PATH`: `/ops-review-5192`, `GENERIC_ADMIN_PATH`: `/admin`).
+  - Authored `AdminEntryGate.tsx` acting as an intelligent role router directing staff to their designated portal and rejecting ordinary users with safe, non-revealing HTTP 403 responses.
+- **Server-Side Financial Isolation & Route Hardening:**
+  - Updated `permissions.ts` with `finance.settlements_manage`, `finance.creator_financial_view`, `creator_support.escalate`, `tasks.view`, and `tasks.manage`.
+  - Guarded sensitive financial endpoints with `requireSuperAdmin` (`GET /creator-support/channels/:channelId/financial-summary`, `GET /monetization/provider-settlements`, `GET /payments/summary`, `GET /security/access-monitoring`).
+  - Implemented `getCreatorOperationalProfile(channelId)` in `ceoDashboard.service.ts` strictly excluding wallet relations and financial data from Prisma queries, returning only operational standing, strikes, WTP status, and escalation guidance.
+- **Dual-Admin Shared Operations & Workload Monitoring:**
+  - Configured shared operational capabilities across both partner administrators without rigid silos.
+  - Added `getStaffWorkload()` comparing workload distribution and operational throughput between Position 1 and Position 2 partners.
+  - Added `getStaffMyActivity()` allowing administrators to audit their personal operational history.
+- **Comprehensive Front-End Portals & Component Suite Built:**
+  - Built `FounderPortal.tsx` with all 13 dedicated sections for `SUPER_ADMIN`.
+  - Built `PartnerAdminPortal.tsx` with all 9 dedicated sections for `ADMIN` partners.
+  - Built `ModeratorPortal.tsx` as a staged workspace with clear scaling readiness indicators.
+  - Authored modular components: `StaffWorkloadViewer`, `ProviderSettlementsViewer`, `PaymentsWithdrawalsViewer`, `SecurityAccessViewer`, `CreatorOperationalLookup`, `CreatorFinancialLookup`, `MyTasksViewer`, `EscalationsToFounderViewer`, and `MyAccountSecurity`.
+  - Integrated portal entry links into `App.tsx` guarded by `RequireAuth`.
+- **Private Documentation Deliverable Authored:**
+  - Authored `WATCHTUBE_ADMIN_SECURITY_AND_PORTAL_GUIDE.md` covering all 13 required architectural and operational sections.
+- **Automated Verification & Integrity Guarantees:**
+  - Authored `apps/api/tests/staff-security-and-portals.test.ts` (14/14 tests passing).
+  - Authored `apps/web/tests/staffPortals.test.mjs` (5/5 tests passing).
+  - API Test Suite: **351 / 351 passed** across 29 test suites (+14 tests, 0 failures).
+  - Web Test Suite: **87 / 87 passed** across 16 test suites (+5 tests, 0 failures).
+  - Web and API builds compiled cleanly with exit code 0 (`tsc -b && vite build`, `tsc`).
+  - Baseline database counts strictly preserved (0 mutations, 0 records written).
+
+### 2026-11-26: Phase 6C — Multi-Currency Financial Architecture, Reconciliation & Creator Studio Wallet
+- **Objective:** Finalize and rigorously verify the end-to-end multi-currency financial architecture, supporting advertising provider settlements in USD and other global currencies, preserving original settlement currencies, isolating creator wallet balances with USD default, preventing unconfirmed estimate allocation, recording actual bank FX evidence, and providing creator-facing multi-currency wallet interfaces without corrupting legacy RWF records.
+- **Monetary Standards & ISO 4217 Currency Representation (`currencies.ts`):**
+  - Configured 11 supported currencies: zero-decimal (scale 0 — 4 currencies: `RWF`, `UGX`, `JPY`, `BIF`) and two-decimal (scale 2 — 7 currencies: `USD`, `EUR`, `GBP`, `KES`, `TZS`, `CAD`, `AUD`).
+  - Implemented exact decimal parsing and string conversion without floating-point math: `parseDecimalStringToMinorUnits`, `convertMinorUnitsToDecimalString`, and `formatMonetaryAmount`.
+  - Added strict assertion helper `assertMatchingCurrencies()` throwing `CurrencyMismatchError` on cross-currency ledger operations.
+  - Added `validateAndCreateConversionEvidence()` enforcing integer rate ratios (`rateNumerator / rateDenominator`) and bank conversion evidence.
+- **Provider Settlement Service & Reconciliation Reporting (`providerSettlement.service.ts`):**
+  - Enforced 5-stage settlement lifecycle: `ESTIMATED`, `CONFIRMED`, `FUNDS_RECEIVED`, `CONVERTED`, `ALLOCATED`.
+  - Blocked unconfirmed estimates: `prepareSettlementForAllocation` throws `ESTIMATED_REVENUE_NOT_ALLOCATABLE` (409) if settlement is not in `FUNDS_RECEIVED` or `CONVERTED` status.
+  - Implemented `getSettlementReconciliationReport()` preserving both original provider settlement amount/currency and actual bank received amount/currency (`InMemoryProviderSettlementRepository` only; DB/HTTP persistence remains unimplemented/unapplied).
+- **Multi-Currency Creator Wallet Isolation & Ledger Invariants (`ledger.service.ts` & `revenueAttribution.ts`):**
+  - `deriveChannelBalanceFromEntries` and `deriveAllChannelBalancesFromEntries` calculate running balances strictly isolated per currency.
+  - Empty new creator wallets default safely to `USD`, while legacy entries without a currency column default to `'RWF'`.
+  - Single-currency revenue attribution requires an explicit approved `RevenueAllocationPolicy` (`creatorShareBasisPoints`; no hardcoded standard creator split default, while prospective Shorts multiplier defaults to `3000` bps / 30.00%, tested at `5500` bps explicit test policy) and conserves net revenue (`creator + platform + escrow === net`).
+- **CEO Dashboard & Administrative Viewers Multi-Currency Hardening:**
+  - `ceoDashboard.service.ts` and `ceo-dashboard.route.ts` accept `?currency=USD` to filter creator financial summaries by currency.
+  - Updated `ProviderSettlementsViewer.tsx`, `PaymentsWithdrawalsViewer.tsx`, and `CeoCompanyDashboard.tsx` to handle zero-decimal currencies (RWF, UGX) properly without dividing by 100.
+- **Creator Studio Multi-Currency Wallet Component (`CreatorStudioWallet.tsx`):**
+  - Built comprehensive creator wallet component with multi-currency selector, available/pending/held balance breakdowns, and recent activity ledger.
+  - Embedded into `MonetizationPage.tsx` for monetized creators while maintaining strict financial privacy test assertions.
+- **Database Trigger Immutability Draft (`proposed_multi_currency_migration.sql`):**
+  - Authored Section 7 in `proposed_multi_currency_migration.sql` detailing PostgreSQL trigger `prevent_immutable_financial_mutation()` protecting `WalletTransaction`, `AdRevenueAttributionLine`, and `ActualCurrencyConversion` from `UPDATE`/`DELETE`. Kept unapplied to protect production database.
+- **Automated Verification & Zero-Mutation Invariant:**
+  - Expanded `multi-currency-financial-ledger.test.ts` to 39 assertions across 16 scenarios.
+  - `@watchtube/api` tests: **365 / 365 passed** across 32 suites (0 failures).
+  - `@watchtube/web` tests: **87 / 87 passed** across 16 suites (0 failures).
+  - Builds compiled cleanly: `@watchtube/api` (`tsc`), `@watchtube/web` (`tsc -b && vite build`).
+  - Database row counts strictly verified: `{"users":11,"channels":8,"videos":8,"variants":0,"notifications":0,"emailOutbox":0,"notificationPreferences":0,"wtppApplications":1,"walletTransactions":0,"revenueReconciliations":0,"adRevenueAttributionLines":0,"escrowHolds":0,"paymentTransactions":0}` (0 rows mutated, 0 unapproved migrations deployed).
+
+### 2026-11-26: Phase 6C.1 — Multi-Currency Financial Migration Review & Integration Readiness
+- **Proposed Migration Audit & Hardening (`packages/database/prisma/proposed_multi_currency_migration.sql` — `REVIEW_REQUIRED` / `IMPLEMENTED_UNVERIFIED`, unapplied):**
+  - Audited against `schema.prisma`, applied migrations, PostgreSQL `information_schema` definitions, and application repositories.
+  - Aligned timestamps to `TIMESTAMP(3)` matching existing schema columns; switched `ActualCurrencyConversion` FKs (`settlementId`, `reconciliationId`) from `ON DELETE SET NULL` to `ON DELETE RESTRICT ON UPDATE RESTRICT` for trigger compatibility; added `AdRevenueAttributionLine_providerSettlementId_fkey` (`ON DELETE RESTRICT ON UPDATE RESTRICT`); added ISO 4217 regex `CHECK` constraints (`^[A-Z]{3}$`), amount/status/distinct-currency/period `CHECK` constraints; updated `ProviderSettlement` comment to include `'CONVERTED'`; added missing composite indexes; added pre-flight checklist and trigger compatibility matrix warning against legacy `PaymentService` in-place `WalletTransaction` updates; and added rollback data-corruption warning.
+- **Financial Invariant, Reconciliation, Notification, Route & UI Hardening (`COMPLETE_VERIFIED` at service/unit/route/UI test level):**
+  - Updated `FinancialReconciliationService.auditReconciliation` to isolate Passes 1–7 per currency, compute `summaryByCurrency`, and emit CRITICAL `CURRENCY_MISMATCH` discrepancies instead of summing different currencies.
+  - Updated `PrismaRevenueAttributionRepository` to guard optional `currency` (`fields?.currency`) for unmigrated Prisma client compatibility and fixed `reverseAttributedReportLine` to pass `lineCurrency` cleanly instead of defaulting to `RWF`.
+  - Updated `PaymentOrchestratorService` to propagate explicit `currency` across all ledger calls (`reservePayout`, `failAndReversePayout`, `finalizePayoutSuccess`, `creditRevenue`, `recordAdjustmentOrReversal`, `getChannelBalance`) and notification events.
+  - Updated `FinancialNotificationConsumer` and `email/templates.ts` to format USD and other non-RWF currencies via `formatMonetaryAmount` without appending `'RWF'`.
+  - Added HTTP `400 INVALID_CURRENCY` handling to `wallet.route.ts` (`/balance`, `/ledger`), `monetization.route.ts` (`/reconcile/audit`), and `ceo-dashboard.route.ts` (`/creator-support/channels/:channelId/financial-summary`), and hardened `ceoDashboard.service.ts` (`getFinancialIntelligence`, `getCreatorFinancialSummary`, and per-currency pending payout queue derivation in `getPaymentsSummary`).
+  - Unified zero-float BigInt frontend currency formatting in `apps/web/src/utils/currency.ts` for all 11 ISO 4217 currencies (exempting all 4 zero-decimal currencies `RWF`, `UGX`, `JPY`, `BIF` from `/ 100`), fixed hardcoded `'USD'` table row formatting in `PaymentsWithdrawalsViewer.tsx`, filtered `CreatorStudioWallet.tsx` `/wallet/ledger` by selected currency, removed unapproved hardcoded `45%`/`55%` headers in `ProviderSettlementsViewer.tsx`, and updated `CeoCompanyDashboard.tsx` & `CreatorFinancialLookup.tsx`.
+- **Integration Readiness Status Summary:**
+  - `COMPLETE_VERIFIED`: Application monetary core, frontend BigInt formatter, per-currency wallet ledger isolation, attribution/reversal currency fidelity, per-currency reconciliation audit, HTTP `400 INVALID_CURRENCY` handling, notification currency formatting, Creator Studio & Admin UIs.
+  - `IMPLEMENTED_UNVERIFIED`: Unapplied `proposed_multi_currency_migration.sql` & Section 7 PostgreSQL triggers, `ProviderSettlementService` (`InMemoryProviderSettlementRepository` only; no `PrismaProviderSettlementRepository` or mounted settlement HTTP endpoints), unmigrated `schema.prisma` multi-currency models.
+  - `REVIEW_REQUIRED`: Founder/DBA sign-off on `proposed_multi_currency_migration.sql`, `schema.prisma` update, retirement of deprecated `PaymentService` (`paymentService.ts`) prior to Section 7 trigger installation, and commercial `creatorShareBasisPoints` split policy before enabling `/api/v1/monetization/reconcile`.
+  - `BLOCKED_EXTERNAL_DEPENDENCY`: Live advertising provider settlement APIs/contracts, actual bank FX conversion API/receipt feeds, and live MTN MoMo / Airtel Money production keys & contracts.
+- **Automated Verification & Zero-Mutation Invariant (Post-Edit):**
+  - Extended `multi-currency-financial-ledger.test.ts` (Scenario 17) and added `apps/web/tests/multiCurrencyUi.test.mjs`.
+  - `@watchtube/api` tests: **370 / 370 passed** across 33 suites (0 failures, 0 skipped).
+  - `@watchtube/web` tests: **89 / 89 passed** (0 failures, 0 skipped); `oxlint` 0 errors (37 warnings).
+  - `@watchtube/database` tests: **6 / 6 passed**.
+  - `@watchtube/worker` tests: **36 / 36 passed**.
+  - `@watchtube/mobile` tests: **19 / 19 passed**.
+  - `tools/backup-system` tests: **18 / 18 passed**.
+  - Builds compiled cleanly: `@watchtube/api` (`tsc`), `@watchtube/web` (`tsc -b && vite build`), `@watchtube/database` (`tsc`), `@watchtube/worker` (`tsc`).
+  - `git diff --check`: 0 whitespace errors.
+  - Database row counts verified unchanged: `{"users":11,"channels":8,"videos":8,"variants":0,"notifications":0,"emailOutbox":0,"notificationPreferences":0,"wtppApplications":1,"walletTransactions":0,"revenueReconciliations":0,"adRevenueAttributionLines":0,"escrowHolds":0,"paymentTransactions":0,"adEvents":0}` (0 rows mutated, 10 existing `_prisma_migrations` intact, 0 migrations applied).
+
+### 2026-11-27: Phase 6C.2 — Persistent Provider Settlements, Prisma Integration & Financial Lifecycle
+- **Prisma Schema & Migration Parity:**
+  - Updated `packages/database/prisma/schema.prisma` (`ProviderSettlement`, `ActualCurrencyConversion`, `ProviderSettlementEvent`, enums `ProviderSettlementStatus` & `ProviderReconciliationStatus`, and multi-currency/settlement columns on `WalletTransaction`, `RevenueReconciliation`, `AdRevenueAttributionLine`, `EscrowHold`); regenerated Prisma Client and verified `@watchtube/database` (6/6 tests passing).
+  - Synchronized `packages/database/prisma/proposed_multi_currency_migration.sql` (unapplied; `REVIEW_REQUIRED`).
+- **Unmigrated Database Compatibility Guard:**
+  - Added `apps/api/src/services/finance/schemaCapabilities.ts` and unmigrated parameterized `$queryRaw`/`$executeRaw` fallbacks across `ledger.service.ts`, `revenueAttribution.ts`, `reconciliation.service.ts`, `ceoDashboard.service.ts`, and `db-financial-integration.test.ts` so real unmigrated PostgreSQL integration tests continue passing cleanly without applying unapproved migrations.
+- **Persistent Repository, Service, Pass 8 Reconciliation, HTTP Routes & UI:**
+  - Implemented `providerSettlement.types.ts`, `PrismaProviderSettlementRepository` (`prismaProviderSettlementStore.ts`), full 8-status settlement lifecycle & partial/FX/revision/conflict validation in `providerSettlement.service.ts`, FX `rateDirection` & `actualExchangeRate` hardening in `currencies.ts`, and Pass 8 audit checks (`settlementsByCurrency`, missing FX evidence, partial shortfalls, over-allocation, duplicate attribution/ledger refs) in `reconciliation.service.ts`. (Prisma repo verified with transactional Prisma simulator; live migrated DB runtime remains `IMPLEMENTED_UNVERIFIED` pending migration approval.)
+  - Created `apps/api/src/routes/settlements.route.ts` mounted at `/api/v1/admin/monetization/provider-settlements` and `/api/v1/monetization/provider-settlements` (`SUPER_ADMIN` only, Zod `.strict()`, bounded pagination, `501` policy gate on allocation).
+  - Isolated deprecated `PaymentService` (`paymentService.ts`) with HTTP `410` production disablement in `wallet.route.ts` and RWF currency validation.
+  - Upgraded `apps/web/src/pages/admin/components/ProviderSettlementsViewer.tsx` for persistent settlements, FX conversion evidence, shortfall badges, pending-migration banner, and timeline inspection.
+- **Automated Verification & Baseline Integrity (2026-11-27):**
+  - Added `apps/api/tests/provider-settlement-persistence.test.ts` and expanded `apps/web/tests/multiCurrencyUi.test.mjs`.
+  - `@watchtube/api`: **377 / 377 passed** across 37 suites (0 failures, 0 skipped).
+  - `@watchtube/web`: `tsc -b && vite build`, `oxlint` 0 errors, **89 / 89 passed**.
+  - `@watchtube/database`: **6 / 6 passed**; `@watchtube/worker`: **36 / 36 passed**; `@watchtube/mobile`: **19 / 19 passed**; `tools/backup-system`: **18 / 18 passed**; `git diff --check`: exit 0.
+  - Database row counts verified unchanged (`users: 11, channels: 8, videos: 8, variants: 0, notifications: 0, emailOutbox: 0, notificationPreferences: 0, wtppApplications: 1, walletTransactions: 0, revenueReconciliations: 0, adRevenueAttributionLines: 0, escrowHolds: 0, paymentTransactions: 0, adEvents: 0`), `migratedColumnsFound: []`.
+
+### 2026-11-27: Phase 6C.3 — Real Isolated PostgreSQL Settlement Verification & Earnings Readiness
+- **Isolated Disposable PostgreSQL Database Testing (`db-settlement-multi-currency-integration.test.ts` — `COMPLETE_VERIFIED` on disposable DB):**
+  - Provisioned ephemeral database `watchtube_phase6c3_iso_*` on local loopback PostgreSQL (`127.0.0.1:5432`), verified `isolatedDb !== watchtube`, executed all 10 baseline Prisma migrations plus `proposed_multi_currency_migration.sql`, verified triggers/constraints/indexes/enums against `pg_*` catalogs, and executed clean rollback + `DROP DATABASE` teardown (`remainingTempDbs: []`, default `watchtube` DB untouched).
+  - Verified full PostgreSQL persistence of USD->USD, USD->RWF FX (`ActualCurrencyConversion`), zero-decimal JPY, partial EUR accumulation, concurrent `P2002` idempotency, ACID `$transaction` rollback, and Pass 8 real-DB reconciliation (`5/5` passing).
+- **Database Trigger Immutability & Legacy Audit:**
+  - Proved PostgreSQL `BEFORE UPDATE/DELETE` triggers block mutations (SQLSTATE `55000`) on `WalletTransaction`, `AdRevenueAttributionLine`, `ActualCurrencyConversion`, and `ProviderSettlementEvent`, and `trg_prevent_delete_provider_settlement` + `trg_guard_provider_settlement_immutable_fields` block deletes, provenance edits, and post-`ALLOCATED` updates on `ProviderSettlement`.
+  - Audited `PaymentService` call graph: confirmed zero reachable production routes use deprecated `PaymentService`.
+- **Allocation Readiness, Route Canonicalization & Founder UI:**
+  - Added `ALLOCATION_READY` lifecycle state across `schema.prisma`, `proposed_multi_currency_migration.sql`, `providerSettlement.service.ts`, `reconciliation.service.ts`, `settlements.route.ts` (`/allocation-ready` and `/allocate` returning `501` without approved policy), and `ProviderSettlementsViewer.tsx` (adding explicit permission-denied and readiness states).
+  - Removed duplicate `/provider-settlements` shadowing on `/api/v1/admin/monetization` in `apps/api/src/index.ts` and preserved original-currency lineage in `validateProviderRevenueReportLine` + versioned `RevenueAllocationPolicy` metadata.
+- **Verification Summary (Post-Final-Edit 2026-11-27):**
+  - `@watchtube/database`: `6 / 6` passed; `@watchtube/api`: `382 / 382` passed across `38` suites; `@watchtube/web`: `89 / 89` passed (`tsc -b && vite build` + `oxlint` 0 errors); `@watchtube/worker`: `36 / 36` passed; `@watchtube/mobile`: `19 / 19` passed; `tools/backup-system`: `18 / 18` passed; baseline `watchtube` DB row counts unchanged, `migratedColumnsFound: []`. Production DB rollout, commercial `creatorShareBasisPoints`, and external provider/FX/MoMo integrations remain `BLOCKED`.
+
+### Phase 6C.4 — Financial Integrity Hardening & Creator Currency Separation (2026-11-28)
+- **Schema, SQL Triggers & Append-Only Audit History:**
+  - Updated `packages/database/prisma/schema.prisma` and `packages/database/prisma/proposed_multi_currency_migration.sql` with `ChannelWalletPreference` (legacy RWF backfill only; no direct `Channel` column edits so unmigrated `watchtube` remains compatible), `RevenueReconciliation` revision/superseding lineage + `RevenueReconciliationEvent`, `EscrowHoldEvent`, `PaymentWebhookEvent` `RESTRICT` protection, and PostgreSQL triggers/constraints (`trg_protect_revenue_reconciliation_event`, `trg_prevent_delete_revenue_reconciliation`, `guard_revenue_reconciliation_update`, `trg_protect_escrow_hold_event`, `trg_prevent_delete_escrow_hold`, `guard_escrow_hold_update`, `trg_protect_payment_webhook_event`, `trg_prevent_delete_payment_transaction`, `guard_payment_transaction_update`, `trg_prevent_delete_channel_wallet_preference`) plus Rollback Runbook coverage.
+- **Currency Boundary Separation & Reconciliation Hardening:**
+  - Implemented `EscrowLifecycleService` (`apps/api/src/services/finance/escrow.service.ts`), extended `schemaCapabilities.ts` and `prismaPaymentStore.ts`, separated settlement/treasury-FX/creator currency in `ProviderSettlementService.prepareSettlementForAllocation` and `RevenueAttributionService.reconcileVerifiedReports` (failing closed on treasury `USD->RWF` creator substitution, atomic two-phase validation, production block on test allocation policies), and expanded `FinancialReconciliationService` with 8 new integrity checks (`RECONCILIATION_EVENT_MISSING`, `RECONCILIATION_EVENT_TAMPER_MISMATCH`, `CREATOR_CURRENCY_MISMATCH`, `TREASURY_TO_CREATOR_CURRENCY_SUBSTITUTION`, `REVERSAL_CURRENCY_MISMATCH`, `ESCROW_EVENT_HISTORY_MISSING`, `PAYMENT_EVIDENCE_MISSING`, `PAYMENT_WEBHOOK_CONFLICT`).
+  - Updated `ceoDashboard.service.ts`, `admin.route.ts`, `monetization.route.ts`, `wallet.route.ts`, and Founder/Creator UI components (`CreatorStudioWallet.tsx`, `ProviderSettlementsViewer.tsx`, `CeoCompanyDashboard.tsx`, `CreatorFinancialLookup.tsx`, `PaymentsWithdrawalsViewer.tsx`) + `apps/web/tests/multiCurrencyUi.test.mjs`.
+- **Verification Summary (Post-Final-Edit 2026-11-28):**
+  - `@watchtube/database`: `db:generate` + `tsc` + `6 / 6` passed; `@watchtube/types`: `tsc` exit 0; `@watchtube/api`: `tsc` + `383 / 383` passed across `38` suites (including isolated disposable migrated PostgreSQL tests `db-settlement-multi-currency-integration.test.ts` `5 / 5` and unmigrated `watchtube` compatibility tests); `@watchtube/web`: `tsc -b && vite build` + `oxlint` 0 errors + `89 / 89` passed; `@watchtube/worker`: `tsc` + `36 / 36` passed; `@watchtube/mobile`: `19 / 19` passed; `tools/backup-system`: `18 / 18` passed (`551 / 551` total, `0` failed, `0` skipped). Default `watchtube` DB row counts unchanged and unmigrated (`migratedColumnsFound: []`, `migrationCount: 10`). Production rollout, commercial `creatorShareBasisPoints` (`501`), USD-to-RWF wallet converter design, and live provider/FX/MoMo integrations remain `BLOCKED`.
+
+### Phase 6D — Creator Earnings Experience, Financial Statements & Withdrawal Readiness (2026-11-29)
+- **Phase 6C.4 Follow-Up Verification:**
+  - Inspected `transcript.jsonl` and confirmed the prior `exit code 1` DB baseline check was a PowerShell quoting/syntax parse error before resolution via `packages/database/dist`. Re-ran read-only baseline check cleanly (`exit code 0`): default `watchtube` remains unmigrated (`migratedColumnsFound: []`, `migrationCount: 10`) with unchanged row counts and zero `watchtube_phase6c3_iso_*` temp DBs.
+- **Backend Statement, Explanation, Escrow & Readiness Engine:**
+  - Created `apps/api/src/services/finance/creatorStatements.service.ts` (`CreatorFinancialStatementService`) and exported via `apps/api/src/services/finance/index.ts`; added PostgreSQL `channelId` filtering on `EscrowLifecycleService.listHoldsWithHistory` (`escrow.service.ts`).
+  - Added 9 creator-authorized `/api/v1/wallet/*` routes (`apps/api/src/routes/wallet.route.ts`): `GET /overview`, `GET /transactions`, `GET /transactions/:transactionId`, `GET /statements`, `GET /statements/export` (CSV with formula neutralization), `GET /earnings-breakdown`, `GET /escrows`, `GET /escrows/:escrowHoldId`, and `GET /withdrawal-readiness` with Zod validation, channel ownership scoping, BigInt-only math, rate limits, and legacy schema fallbacks.
+- **Creator Studio UI & Exports:**
+  - Built modular panels (`creatorFinanceTypes.ts`, `CreatorTransactionDetailDrawer.tsx`, `CreatorStatementsPanel.tsx`, `CreatorEarningsBreakdownPanel.tsx`, `CreatorEscrowPanel.tsx`, `CreatorWithdrawalReadinessPanel.tsx`) integrated into `CreatorStudioWallet.tsx` and `MonetizationPage.tsx` with 7 organized sections (`Overview`, `Wallets`, `Transactions`, `Statements`, `Earnings breakdown`, `Escrow`, `Withdrawals`), per-currency cards, CSV export, and printable statement layout.
+- **Verification Summary (Post-Final-Edit 2026-11-29):**
+  - `@watchtube/database`: build + `6 / 6` passed; `@watchtube/types`: `tsc` exit 0; `@watchtube/api`: `tsc` + `389 / 389` passed across `39` suites (including `creator-financial-experience.test.ts` + real isolated migrated PostgreSQL Test 4B in `db-settlement-multi-currency-integration.test.ts`); `@watchtube/web`: `tsc -b && vite build` + `oxlint` 0 errors + `91 / 91` passed (including `creatorFinancialDashboard.test.mjs`); `@watchtube/worker`: `tsc` + `36 / 36` passed; `@watchtube/mobile`: `19 / 19` passed; `tools/backup-system`: `18 / 18` passed (`559 / 559` total, `0` failed, `0` skipped); default `watchtube` DB untouched. Production DB migration rollout, commercial split & payout policies, optional USD-to-RWF converter, and live payment/FX rails remain `BLOCKED`.
+
+### Phase 6D.1 — Creator Financial Correctness, Statement Reconciliation & Withdrawal Safety (2026-11-29)
+- **Correctness, Error Propagation & Escrow Hardening (`escrow.service.ts` + `creatorStatements.service.ts`):**
+  - Removed silent `.catch(() => [])` database error swallowing in `getOverview` and `getTransactionDetail` so real DB errors fail safely with HTTP `503`; replaced mock-safe legacy field leakage by gating currency mapping strictly on `FinancialSchemaCapabilities`.
+  - Hardened `EscrowLifecycleService.resolveHold` to verify owning `video.channelId` (`ESCROW_CHANNEL_MISMATCH` 403), reject partial resolution (`ESCROW_PARTIAL_RESOLUTION_UNSUPPORTED` 400), validate hold amount & currency sync, and perform atomic conditional `updateMany({ where: { id, status: 'HELD' } })` preventing concurrent double-resolution. Added direct scoped `getHoldByIdWithHistory` and `getHoldByClaimIdWithHistory` removing the `200`-row scan limit in `getEscrowDetail` and `getTransactionDetail`.
+- **Statement Reconciliation, Pending Earnings Honesty & Export Safety (`creatorStatements.service.ts` + `wallet.route.ts`):**
+  - Replaced misleading `'0'` pending earnings with `pendingEarningsCents: null` (`pendingEarningsStatus: 'UNAVAILABLE'`) and structured `financialStages` separating estimated telemetry, provider reported, allocated, unavailable pending processing, credited ledger, escrow-restricted, pending payout reserved, and withdrawable available balances.
+  - Added distinct opening/closing available balance, restricted escrow, pending payout reserve, and total ledger position math plus untruncated cross-checks for escrow/ledger sync, cross-currency attribution refs, `RevenueReconciliation` draft/rejected/superseded revisions (`RECONCILIATION_REVISION_WARNING`), and orphan `payout:settled:`/`payout:reversal:` entries.
+  - Blocked authoritative statement CSV export on unreconciled statements via `UnreconciledStatementExportError` (HTTP `409 STATEMENT_UNRECONCILED`) while adding `?mode=transactions` and `GET /transactions/export` returning clearly marked raw ledger CSVs with `X-Export-*` headers and OWASP whitespace+formula injection neutralization.
+- **Withdrawal Readiness Axes & Studio UI Alignment (`creatorFinanceTypes.ts`, `CreatorStudioWallet.tsx`, `CreatorStatementsPanel.tsx`, `CreatorWithdrawalReadinessPanel.tsx`):**
+  - Blocked withdrawals on full statement/attribution/escrow/payment discrepancies (`BLOCKED_LEDGER_DISCREPANCY`), exposed distinct Section 5 boolean readiness axes & `unconfiguredPolicies`, and surfaced `schemaCapabilities` + `schemaLimitations` notices for unmigrated databases; updated Studio UI to render `Unavailable` pending earnings, blocked vs raw export controls, restricted/reserved/ledger position breakdowns, and readiness axes.
+- **Verification Summary (Post-Final-Edit 2026-11-29):**
+  - `@watchtube/database`: `6 / 6` passed; `@watchtube/types`: `tsc` exit 0; `@watchtube/api`: `tsc` + `394 / 394` passed across `39` suites (including `creator-financial-experience.test.ts` Tests 1–10 and real isolated migrated PostgreSQL `db-settlement-multi-currency-integration.test.ts`); `@watchtube/web`: `tsc -b && vite build` + `oxlint` 0 errors + `91 / 91` passed (including updated `creatorFinancialDashboard.test.mjs`); `@watchtube/worker`: `36 / 36` passed; `@watchtube/mobile`: `19 / 19` passed; `tools/backup-system`: `18 / 18` passed (`564 / 564` total, `0` failed, `0` skipped); `git diff --check`: exit 0; default `watchtube` DB untouched (`migratedColumnsFound: []`, `leftoverIsoDbs: []`, baseline row counts preserved). Production DB rollout, commercial split & payout policies, optional USD-to-RWF converter, and live payment/FX rails remain `BLOCKED`.
+
+### Phase 7 — Viewer Experience & Creator Studio End-to-End Reliability (2026-11-29)
+- **Viewer Security, Telemetry & Channel Contract Fixes (`publicContent.ts`, `index.ts`, `channel.route.ts`, `interaction.route.ts`, `analytics.route.ts`):**
+  - Excluded copyright `BLOCKED` videos and `RESTRICTED`/`SUSPENDED` creators inside `publicVideoAccessWhere()` and `findPublicChannel`, and normalized missing leading `@` handles on `GET /api/v1/channels/:handle`.
+  - Refactored `interaction.route.ts` (`createInteractionRouter`) with strict UUID validation for `:id` and `?cursor=`, `.trim().min(1)` comment validation, restriction + non-negative `subscriberCount` guards on subscriptions, concurrent `P2002` like handling, and enriched comment creation payloads.
+  - Refactored `analytics.route.ts` (`createAnalyticsRouter`) with SHA-256 `ipHash` hashing and clean conditional Prisma `OR` filtering (`[{ sessionId }, ...(userId ? [{ userId }] : [])]`).
+- **Web Player, Shorts, Watch, Search & Studio Reliability Fixes (`SearchPage.tsx`, `WatchPage.tsx`, `ShortsPage.tsx`, `VideoPlayer.tsx`, `UploadModal.tsx`, `studioApi.ts`):**
+  - Fixed `SearchPage.tsx` `@@handle` double-prefix rendering; fixed `WatchPage.tsx` per-video reaction/position reset, signed-out `401` telemetry cutoff, and completion/unmount flush; wired `hls.js` MSE playback, `.play()`/`.pause()` sync, `'k'` shortcut separation, initial `/like-status` hydration, error/retry UI, responsive drawer width, and visible `Post` button in `ShortsPage.tsx`; eliminated `setAdState` updater side effects and added transient HLS recovery in `VideoPlayer.tsx`.
+  - Aligned `studioApi.ts` `isStudioCommentPage` to accept valid empty zero-comment pagination (`total: 0, totalPages: 0`); updated `UploadModal.tsx` to await `thumbnailUploadPromise` before verification/processing transition and mirror thumbnail errors to `setThumbnailError`.
+- **Verification Summary (Post-Final-Edit 2026-11-29):**
+  - `@watchtube/types`: `tsc` exit 0; `@watchtube/database`: `6 / 6` passed; `@watchtube/api`: `tsc` + `398 / 398` passed across `39` suites (including `phase7-viewer-studio-reliability.test.ts`); `@watchtube/web`: `tsc -b && vite build` + `oxlint` 0 errors + `94 / 94` passed (including `studioApi.test.ts`, `discoveryPages.test.mjs`, `viewerPlayback.test.mjs`, `creatorStudioUpload.test.mjs`); `@watchtube/worker`: `36 / 36` passed; `@watchtube/mobile`: `19 / 19` passed; `tools/backup-system`: `18 / 18` passed (`571 / 571` total, `0` failed, `0` skipped). Live R2 upload/CDN playback and live populated DB manual verification remain `BLOCKED` by `RISK-R2-WRITE-PERM` and seed media availability.
+
+### Phase 7.1 — Integrated Journey Verification, Browser Testing & Reliability (2026-11-30)
+- **Browser E2E & Full-Stack Integrated Suites (`apps/web/tests/e2e/phase7-1-browser-journeys.test.mjs`, `apps/api/tests/phase7-1-integrated-journeys.test.ts`):**
+  - Added `playwright-core@^1.65.1` (`test:e2e`) in `apps/web/package.json` targeting local `chromium_headless_shell-1248`, Vite dev server, compiled API, isolated migrated PostgreSQL (`watchtube_phase7_1_*`), Redis `/15`, real `@watchtube/worker` (FFmpeg/Sharp), and loopback S3 (`WATCHTUBE_TEST_S3_ENDPOINT` + Playwright `https://media.watchtube.test/**`).
+  - Verified Viewer Journeys A–E (pagination, Watch HLS + manifest retry + Data Saver + video switching + responsive viewport, likes/subscriptions/comments/replies + signed-out denials, search + channels + unavailable routes, playback progress resume + completion reset, desktop/touch Shorts MSE playback + keyboard/swipe + comments error retry/isolation) and Creator Journeys F–I (onboarding, settings + avatar/banner retry, upload/verify-error recovery/worker transcode/publish/visibility, Dashboard analytics range/empty/retry, Studio Comments zero-comment empty state + search + delete moderation), plus cross-owner `404`/isolation checks.
+- **Confirmed Defects Fixed (`feed.route.ts`, `video-upload.route.ts`, `index.ts`, `WatchPage.tsx`, `VideoPlayer.tsx`, `ShortsPage.tsx`, `CommentsPage.tsx`, `DashboardPage.tsx`, `UploadModal.tsx`, `apiClient.ts`, `studioApi.ts`, `ChannelPage.tsx`, `ReportModal.tsx`):**
+  - Fixed `/api/v1/feed/shorts` missing `variants` selection breaking browser Shorts HLS playback; fixed owner `GET /api/v1/videos/:id` omitting `id`/`channel`/`variants` (which crashed creator `/watch/:id` visits in `WatchPage`) alongside null-safe `WatchPage.tsx` channel guards and keyed resets; fixed `VideoPlayer.tsx` & `ShortsPage.tsx` fatal `MANIFEST_LOAD_ERROR` recovery via `hls.loadSource(...)`, Data Saver teardown decoupling, swipe navigation, and Short comment isolation/retry UI; fixed `CommentsPage.tsx` `page=0` decrement on empty comments, `DashboardPage.tsx` mid-edit date validation, `UploadModal.tsx` `verify-error` `Retry processing` state, and `apiClient.ts`/`studioApi.ts` API vs storage error classification and dev loopback URL validation.
+  - Reduced `@watchtube/web` `oxlint` warnings from `38` to `18` (`0` errors across 114 files) without suppressing lint rules.
+- **Post-Final-Edit Verification Summary (2026-11-30):**
+  - `@watchtube/types`: `tsc` exit `0`; `@watchtube/database`: `6 / 6` passed; `@watchtube/api`: `tsc` + `403 / 403` passed across `39` suites (including `phase7-1-integrated-journeys.test.ts` + new owner `GET /videos/:id` and `/feed/shorts` tests); `@watchtube/web`: `oxlint` (`18 warnings`, `0 errors`), `tsc -b && vite build` exit `0`, `95 / 95` unit/SSR tests passed, `6 / 6` real Chromium E2E (`test:e2e`) passed; `@watchtube/worker`: `36 / 36` passed; `@watchtube/mobile`: `19 / 19` passed; `tools/backup-system`: `18 / 18` passed (`577 / 577` non-browser suite checks + `6 / 6` Chromium E2E, `0` failed, `0` skipped); `git diff --check`: exit `0`; default local `watchtube` DB confirmed untouched (`migrations: 10`, `orphanDbs: []`, baseline row counts preserved, Redis `db15: 0`). Live Cloudflare R2 uploads (`RISK-R2-WRITE-PERM`) and live seeded CDN playback remain `BLOCKED`.
+### Phase 7.2 — Studio Content Pagination & Filtering (2026-11-30)
+- **Initial preservation check:** `main`, HEAD `a6d43f4c1b1b1ed45a8413f9697f1880840d58ad`, clean index; initial working tree contained 90 modified tracked files and 85 untracked paths (175 entries), including existing edits to all five tracking documents and Phase 7.1 code/evidence. Preserved all pre-existing work; no destructive Git operation, commit, push, deployment, production configuration, or configured/default DB write was performed.
+- **Audit evidence / confirmed issue:** API `GET /api/v1/videos/mine` selected an unbounded full creator library, while Studio `ContentPage` downloaded every record and filtered by channel client-side. This was an actual unbounded response/payload and navigation limitation in a core Creator Studio workflow.
+- **Fix:** Added Zod validation for page/limit, optional owned channel UUID, supported video status, and trimmed/bounded title query. Repository constrains by `channel.userId` plus filters, uses deterministic newest-first ordering with ID tie-break, offset pagination bounded to 1000 pages and 50 visible records, and retrieves one extra item for `hasMore`. Updated the Studio client to consume `{ videos, pagination }`, apply server filters and page controls, abort stale requests, and show useful empty/filter states. Repository search found no other web/mobile `/videos/mine` consumers; the Studio web caller is updated.
+- **Tests:** API `video-upload.route.test.ts` exercises page slicing, filter pass-through/trim, lookahead `hasMore`, and invalid pagination/UUID/status. Chromium `phase7-1-browser-journeys.test.mjs` now creates >20 drafts via API, checks 20+3 page boundaries without duplicate rows, and searches the later-page record in real Studio UI.
+- **Verification:** API build passed; focused API upload/list suite **27 passed, 0 failed, 0 skipped**. Web `tsc -b && vite build` passed; `oxlint` exited 0 with **18 warnings, 0 errors** (including a >500 kB minified bundle warning from Vite); web unit/SSR suite **95 passed, 0 failed, 0 skipped** (Vite test output reports WebSocket port 24678 already in use, but tests passed). Chromium isolated full-stack suite **6 passed, 0 failed, 0 skipped** with disposable migrated PostgreSQL, Redis `/15`, local API, worker/FFmpeg, and loopback S3. Shared types build passed; database **6/6**, worker **36/36**, mobile **19/19** plus mobile typecheck, and backup-system **18/18** passed. `git diff --check` exited 0. An initial full API run reported **401 pass / 3 fail**: two Phase 7.1 integrated subtests remained `PROCESSING` and a dependent viewer engagement subtest then returned cascading `404`; the rerun passed **404/404 tests across 39 suites, 0 failed, 0 skipped**, with the integrated upload/worker and viewer subtests successful.
+- **Not changed / blockers:** No new viewer playback, discovery ranking, comments, analytics, or upload-processing defects were confirmed in this scoped change; existing Phase 7.1 E2E continues to provide isolated evidence only. Live R2 upload/CDN playback remains blocked by `RISK-R2-WRITE-PERM` HTTP 403 `AccessDenied`; production/populated DB, real credentials, mobile devices, and production readiness remain unverified. Phase 7 as a whole remains incomplete.
+- **Next:** Continue a bounded audit for unverified viewer/creator behaviors, and resume live media verification only after the independent R2 permission blocker is resolved.

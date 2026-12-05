@@ -1,9 +1,10 @@
 import express, { Response } from 'express';
 import { z } from 'zod';
 import { AuthRequest } from '../middleware/auth';
-import { requireSuperAdmin, requireAdmin } from '../middleware/admin';
+import { requireSuperAdmin, requireAdministrator } from '../middleware/admin';
 import {
   getAdminPositions,
+  issueAdminPasswordReset,
   inviteAdmin,
   listAdminInvitations,
   revokeInvitation,
@@ -11,13 +12,15 @@ import {
   suspendAdmin,
   restoreAdmin,
   revokeAdminPosition,
+  revokeAdminSessions,
   updateAdminPermissions,
 } from '../services/adminManagement.service';
 
 const router = express.Router();
+const partnerResetBuckets = new Map<string, { count: number; resetAt: number }>();
 
 // View all three positions: accessible to Admins and SUPER_ADMIN
-router.get('/positions', requireAdmin, async (_req: AuthRequest, res: Response) => {
+router.get('/positions', requireAdministrator, async (_req: AuthRequest, res: Response) => {
   try {
     const positions = await getAdminPositions();
     res.status(200).json(positions);
@@ -116,6 +119,39 @@ router.post('/positions/:positionNumber/revoke', requireSuperAdmin, async (req: 
     res.status(200).json(result);
   } catch (error) {
     res.status(400).json({ error: error instanceof Error ? error.message : 'Failed to revoke admin.' });
+  }
+});
+
+router.post('/positions/:positionNumber/sessions/revoke', requireSuperAdmin, async (req: AuthRequest, res: Response) => {
+  try {
+    const positionNumber = parseInt(req.params.positionNumber, 10);
+    const result = await revokeAdminSessions(positionNumber, req.user!.id);
+    res.status(200).json(result);
+  } catch (error) {
+    res.status(400).json({ error: error instanceof Error ? error.message : 'Failed to revoke admin sessions.' });
+  }
+});
+
+router.post('/positions/:positionNumber/password-reset', requireSuperAdmin, async (req: AuthRequest, res: Response) => {
+  try {
+    const positionNumber = parseInt(req.params.positionNumber, 10);
+    const key = `${req.user!.id}:${positionNumber}`;
+    const existing = partnerResetBuckets.get(key);
+    const timestamp = Date.now();
+    if (!existing || timestamp >= existing.resetAt) {
+      partnerResetBuckets.set(key, { count: 1, resetAt: timestamp + 10 * 60_000 });
+    } else {
+      existing.count += 1;
+      if (existing.count > 3) {
+        res.setHeader('Retry-After', String(Math.ceil((existing.resetAt - timestamp) / 1000)));
+        res.status(429).json({ error: 'Too many partner password reset requests. Try again later.' });
+        return;
+      }
+    }
+    const result = await issueAdminPasswordReset(positionNumber, req.user!.id);
+    res.status(201).json(result);
+  } catch (error) {
+    res.status(400).json({ error: error instanceof Error ? error.message : 'Failed to issue password reset.' });
   }
 });
 

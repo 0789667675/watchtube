@@ -25,6 +25,9 @@ function createAuthenticate(findUser) {
                 return;
             }
             userId = decoded.id;
+            if (typeof decoded.sid === 'string') {
+                req.authSessionId = decoded.sid;
+            }
         }
         catch {
             res.status(401).json({ error: 'Invalid token' });
@@ -49,6 +52,30 @@ function createAuthenticate(findUser) {
         if (user.status === 'RESTRICTED' || user.status === 'SUSPENDED') {
             res.status(403).json({ error: 'Account access is restricted' });
             return;
+        }
+        if (req.authSessionId) {
+            try {
+                const session = await database_1.db.authSession.findUnique({
+                    where: { id: req.authSessionId },
+                    select: { id: true, userId: true, revokedAt: true, expiresAt: true },
+                });
+                if (!session
+                    || session.userId !== user.id
+                    || session.revokedAt
+                    || session.expiresAt <= new Date()) {
+                    res.status(401).json({ error: 'Session revoked or expired' });
+                    return;
+                }
+                await database_1.db.authSession.update({
+                    where: { id: req.authSessionId },
+                    data: { lastUsedAt: new Date() },
+                });
+            }
+            catch (error) {
+                console.error('[API] Authentication session lookup failed.');
+                res.status(503).json({ error: 'Authentication is temporarily unavailable' });
+                return;
+            }
         }
         req.user = { id: user.id, role: user.role };
         next();

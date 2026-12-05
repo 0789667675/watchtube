@@ -112,11 +112,12 @@ async function createHarness(): Promise<TestHarness> {
       channels.push(channel);
       return settingsOf(channel);
     },
-    findPublicChannel: async (handle) => {
+    findPublicChannel: async (handle, page, limit) => {
       const channel = channels.find((item) => item.handle === handle);
       if (!channel) return null;
       const { userId: _userId, ...publicChannel } = channel;
-      return publicChannel;
+      const offset = (page - 1) * limit;
+      return { ...publicChannel, videos: channel.videos.slice(offset, offset + limit + 1) };
     },
     findOwnedChannel: async (channelId, userId) => {
       calls.settingsReads.push({ channelId, userId });
@@ -159,6 +160,7 @@ async function request(
     },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
+
 }
 
 beforeEach(() => {
@@ -169,6 +171,44 @@ afterEach(async () => {
   await Promise.all(activeServers.map((server) => new Promise<void>((resolve, reject) => {
     server.close((error) => error ? reject(error) : resolve());
   })));
+});
+
+test('public channel videos use validated bounded pagination with a lookahead page', async () => {
+  const harness = await createHarness();
+  harness.channels[0].videos = Array.from({ length: 3 }, (_, index) => ({
+    id: `video-${index + 1}`,
+    title: `Channel video ${index + 1}`,
+    description: null,
+    thumbnailUrl: null,
+    duration: null,
+    viewsCount: 0,
+    createdAt: `2026-01-0${index + 1}T00:00:00.000Z`,
+    publishedAt: null,
+  }));
+
+  const secondPage = await request(
+    harness.baseUrl,
+    '/@first?page=2&limit=1',
+    'GET',
+    undefined,
+    '',
+  );
+  const payload = await secondPage.json() as {
+    videos: Array<{ id: string }>;
+    pagination: { page: number; limit: number; hasMore: boolean };
+  };
+  assert.equal(secondPage.status, 200);
+  assert.deepEqual(payload.videos.map(({ id }) => id), ['video-2']);
+  assert.deepEqual(payload.pagination, { page: 2, limit: 1, hasMore: true });
+
+  const invalid = await request(
+    harness.baseUrl,
+    '/@first?page=0',
+    'GET',
+    undefined,
+    '',
+  );
+  assert.equal(invalid.status, 400);
 });
 
 test('only an authenticated channel owner can retrieve settings', async () => {
@@ -243,6 +283,11 @@ test('an owner can update channel fields and the public channel endpoint returns
   assert.equal(publicChannel.handle, updated.handle);
   assert.equal(publicChannel.description, updated.description);
   assert.equal(publicChannel.videos.length, 1);
+  assert.deepEqual((publicChannel as TestChannel & { pagination: unknown }).pagination, {
+    page: 1,
+    limit: 12,
+    hasMore: false,
+  });
 });
 
 test('unauthenticated and non-owner update attempts cannot change a channel', async () => {

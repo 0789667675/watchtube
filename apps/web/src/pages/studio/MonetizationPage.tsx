@@ -5,6 +5,7 @@ import { CircleDollarSign } from 'lucide-react';
 import { apiClient, getApiErrorMessage } from '../../api/apiClient';
 import { isStudioMonetizationStatus } from './studioApi';
 import type { StudioMonetizationStatus, StudioOutletContext } from './studioApi';
+import { formatMinorUnits, type CreatorFinancialOverviewResponse, type CreatorEarningsBreakdownResponse } from '../../components/studio/creatorFinanceTypes';
 
 type StatusResult =
   | { state: 'loading' }
@@ -23,11 +24,16 @@ function isPendingApplication(value: unknown): boolean {
 export function MonetizationPage() {
   const { profile } = useOutletContext<StudioOutletContext>();
   const [attempt, setAttempt] = useState(0);
-  const [selectedChannelId, setSelectedChannelId] = useState(profile.channels[0]?.id ?? '');
+  const [selectedChannelId] = useState(profile.channels[0]?.id ?? '');
   const [result, setResult] = useState<StatusResult>({ state: 'loading' });
   const [isApplying, setIsApplying] = useState(false);
   const [applicationError, setApplicationError] = useState('');
   const [applicationNotice, setApplicationNotice] = useState('');
+  const [verifiedEarnings, setVerifiedEarnings] = useState<{
+    state: 'idle' | 'loading' | 'ready' | 'unavailable';
+    currency?: string;
+    amountCents?: string;
+  }>({ state: 'idle' });
   const activeChannelId = profile.channels.some((channel) => channel.id === selectedChannelId)
     ? selectedChannelId
     : profile.channels[0]?.id ?? '';
@@ -59,6 +65,49 @@ export function MonetizationPage() {
       });
     return () => controller.abort();
   }, [activeChannelId, attempt]);
+
+  useEffect(() => {
+    if (result.state !== 'ready' || !result.value.isMonetized) {
+      setVerifiedEarnings({ state: 'idle' });
+      return;
+    }
+
+    const controller = new AbortController();
+    setVerifiedEarnings({ state: 'loading' });
+
+    void (async () => {
+      try {
+        const [overviewResponse, earningsResponse] = await Promise.all([
+          apiClient.get<CreatorFinancialOverviewResponse>('/api/v1/wallet/overview', {
+            signal: controller.signal,
+            params: { channelId: activeChannelId },
+          }),
+          apiClient.get<CreatorEarningsBreakdownResponse>('/api/v1/wallet/earnings-breakdown', {
+            signal: controller.signal,
+            params: { channelId: activeChannelId },
+          }),
+        ]);
+
+        const currency = overviewResponse.data.designatedWalletCurrency;
+        const earnings = earningsResponse.data.summaryByCurrency[currency];
+        if (!earnings) {
+          setVerifiedEarnings({ state: 'ready', currency });
+          return;
+        }
+
+        setVerifiedEarnings({
+          state: 'ready',
+          currency,
+          amountCents: earnings.creatorAttributableCents,
+        });
+      } catch (error) {
+        if (axios.isAxiosError(error) && error.code === 'ERR_CANCELED') return;
+        setVerifiedEarnings({ state: 'unavailable' });
+      }
+    })();
+
+    return () => controller.abort();
+  }, [activeChannelId, result]);
 
   const handleApply = async () => {
     if (result.state !== 'ready' || result.value.channelId !== activeChannelId || !result.value.canApply || isApplying) return;
@@ -127,25 +176,6 @@ export function MonetizationPage() {
         <p className="mt-1 text-sm text-text-muted">
           All creators may apply; administrators review applications manually. There are no subscriber or watch-hour thresholds.
         </p>
-        {profile.channels.length > 1 && (
-          <label className="mt-4 block max-w-lg text-sm font-medium">
-            Channel
-            <select
-              value={activeChannelId}
-              onChange={(event) => {
-                setResult({ state: 'loading' });
-                setApplicationError('');
-                setApplicationNotice('');
-                setSelectedChannelId(event.target.value);
-              }}
-              className="mt-1 w-full rounded-control border border-border bg-surface-light px-3 py-2 dark:bg-surface-dark"
-            >
-              {profile.channels.map((channel) => (
-                <option key={channel.id} value={channel.id}>{channel.name} ({channel.handle})</option>
-              ))}
-            </select>
-          </label>
-        )}
       </header>
 
       {applicationNotice && (
@@ -155,17 +185,35 @@ export function MonetizationPage() {
       )}
 
       {status.isMonetized ? (
-        <section className="rounded-card border border-green-300 bg-green-50 p-6 dark:border-green-800 dark:bg-green-950/30">
-          <div className="flex items-start gap-4">
-            <CircleDollarSign aria-hidden="true" className="h-8 w-8 shrink-0 text-green-700 dark:text-green-400" />
-            <div>
-              <h2 className="text-lg font-bold text-green-900 dark:text-green-300">Partner Program Approved</h2>
-              <p className="mt-1 text-sm text-green-800 dark:text-green-200">
-                This channel is approved for the WatchTube Partner Program.
-              </p>
+        <div className="space-y-6">
+          <section className="rounded-card border border-green-300 bg-green-50 p-6 dark:border-green-800 dark:bg-green-950/30">
+            <div className="flex items-start gap-4">
+              <CircleDollarSign aria-hidden="true" className="h-8 w-8 shrink-0 text-green-700 dark:text-green-400" />
+              <div>
+                <h2 className="text-lg font-bold text-green-900 dark:text-green-300">Partner Program Approved</h2>
+                <p className="mt-1 text-sm text-green-800 dark:text-green-200">
+                  This channel is approved for the WatchTube Partner Program.
+                </p>
+              </div>
             </div>
-          </div>
-        </section>
+          </section>
+          <section className="rounded-card border border-border bg-surface-light p-5 dark:bg-surface-dark sm:p-6">
+            <h2 className="font-semibold">Verified earnings</h2>
+            {verifiedEarnings.state === 'loading' && (
+              <p role="status" className="mt-2 text-sm text-text-muted">Checking recorded verified earnings…</p>
+            )}
+            {verifiedEarnings.state === 'unavailable' && (
+              <p className="mt-2 text-sm text-text-muted">Verified earnings information is temporarily unavailable.</p>
+            )}
+            {verifiedEarnings.state === 'ready' && verifiedEarnings.currency && (
+              <p className="mt-2 text-sm text-text-muted">
+                {verifiedEarnings.amountCents
+                  ? `Verified creator earnings: ${formatMinorUnits(verifiedEarnings.amountCents, verifiedEarnings.currency)}.`
+                  : `No verified earnings have been recorded in ${verifiedEarnings.currency} yet.`}
+              </p>
+            )}
+          </section>
+        </div>
       ) : (
         <section className="rounded-card border border-border bg-surface-light p-5 dark:bg-surface-dark sm:p-6">
           <h2 className="text-lg font-semibold">Application status</h2>
@@ -176,6 +224,14 @@ export function MonetizationPage() {
           <div className="mt-5 border-t border-divider pt-5">
             {status.applicationStatus === 'PENDING' && (
               <p role="status" className="font-semibold">Application pending administrator review.</p>
+            )}
+            {status.applicationStatus === 'NOT_APPLIED' && (
+              <p>No application has been submitted for this channel.</p>
+            )}
+            {status.applicationStatus === 'APPROVED' && (
+              <p role="status" className="font-semibold">
+                Your application is approved. Monetization has not been enabled for this channel yet.
+              </p>
             )}
             {status.applicationStatus === 'REJECTED' && (
               <div className="space-y-2">
@@ -206,7 +262,7 @@ export function MonetizationPage() {
       <section className="rounded-card border border-border bg-surface-light p-5 dark:bg-surface-dark sm:p-6">
         <h2 className="font-semibold">Program Information</h2>
         <p className="mt-2 text-sm text-text-muted">
-          WatchTube Partner Program membership unlocks monetization and creator support benefits. Detailed statements and reports will be accessible once monetization features are enabled for your channel.
+          WatchTube Partner Program membership requires approval. Monetization and withdrawals are enabled only when this channel is approved and the supported financial services are available.
         </p>
       </section>
     </section>

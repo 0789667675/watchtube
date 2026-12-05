@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { db as prisma } from '@watchtube/database';
 import { AuthRequest } from '../middleware/auth';
 import { requirePermission } from '../middleware/rbac';
+import { requireAdministrator } from '../middleware/admin';
 import { recordAuditEvent } from '../services/audit.service';
 import { emitPlatformEvent } from '../services/notifications';
 
@@ -379,7 +380,7 @@ router.get('/:id/strikes', requirePermission('users.view'), async (req: Request,
  * GET /api/v1/admin/users/:id/reports
  * List reports filed by or filed against this user.
  */
-router.get('/:id/reports', requirePermission('reports.view'), async (req: Request, res: Response) => {
+router.get('/:id/reports', requireAdministrator, requirePermission('reports.view'), async (req: Request, res: Response) => {
   const { id } = req.params;
   if (!UUID_REGEX.test(id)) {
     return res.status(400).json({ error: 'Invalid user ID format.' });

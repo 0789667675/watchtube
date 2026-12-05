@@ -46,6 +46,6 @@ async function startServer() {
     });
     strict_1.default.equal(response.status, 501);
     strict_1.default.deepEqual(await response.json(), {
-        error: 'Payouts are unavailable until a verified payment-provider integration is configured.',
+        error: 'Withdrawals are not available yet.',
     });
 });

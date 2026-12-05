@@ -1,0 +1,102 @@
+name: Worker Docker Image CI
+
+on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - 'apps/worker/**'
+      - 'packages/database/**'
+      - 'packages/config/**'
+      - 'packages/types/**'
+      - 'pnpm-lock.yaml'
+      - 'pnpm-workspace.yaml'
+      - 'package.json'
+      - '.dockerignore'
+      - '.github/workflows/worker-docker.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-verify:
+    name: Build & Smoke Test Worker Container
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build Worker Docker Image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: apps/worker/Dockerfile
+          push: false
+          load: true
+          tags: watchtube-worker:ci-test
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Verify non-root execution
+        run: |
+          echo "Verifying container user..."
+          USER_ID=$(docker run --rm --entrypoint "" watchtube-worker:ci-test id -u)
+          USER_NAME=$(docker run --rm --entrypoint "" watchtube-worker:ci-test whoami)
+          echo "Container running as user: $USER_NAME (UID: $USER_ID)"
+          if [ "$USER_ID" -eq 0 ]; then
+            echo "ERROR: Container is running as root (UID 0)! Non-root execution required."
+            exit 1
+          fi
+          test "$USER_ID" -eq 1000
+
+      - name: Verify FFmpeg and FFprobe binary availability
+        run: |
+          echo "Verifying FFmpeg..."
+          docker run --rm --entrypoint "" watchtube-worker:ci-test ffmpeg -version | head -n 2
+          echo "Verifying FFprobe..."
+          docker run --rm --entrypoint "" watchtube-worker:ci-test ffprobe -version | head -n 2
+
+      - name: Verify writable temporary directory
+        run: |
+          echo "Verifying WATCHTUBE_TEMP_DIR writability for non-root user..."
+          docker run --rm --entrypoint "" watchtube-worker:ci-test sh -c '
+            echo "Checking $WATCHTUBE_TEMP_DIR permissions..."
+            test -d "$WATCHTUBE_TEMP_DIR" || exit 1
+            TEST_FILE="$WATCHTUBE_TEMP_DIR/test_write_$$"
+            touch "$TEST_FILE" || exit 1
+            echo "write_ok" > "$TEST_FILE" || exit 1
+            grep -q "write_ok" "$TEST_FILE" || exit 1
+            rm -f "$TEST_FILE" || exit 1
+            echo "Temporary directory $WATCHTUBE_TEMP_DIR is confirmed writable by $(whoami)"
+          '
+
+      - name: Verify expected worker startup files and compiled artifacts
+        run: |
+          echo "Checking worker distribution files..."
+          docker run --rm --entrypoint "" watchtube-worker:ci-test sh -c '
+            test -f /app/apps/worker/dist/worker.js || { echo "dist/worker.js missing"; exit 1; }
+            test -f /app/apps/worker/scripts/start.cjs || { echo "scripts/start.cjs missing"; exit 1; }
+            test -f /app/packages/database/dist/index.js || { echo "database dist/index.js missing"; exit 1; }
+            test -d /app/apps/worker/node_modules/bullmq || { echo "bullmq node_modules missing"; exit 1; }
+            test -d /app/apps/worker/node_modules/ioredis || { echo "ioredis node_modules missing"; exit 1; }
+            test -d /app/apps/worker/node_modules/@watchtube/database || { echo "@watchtube/database link missing"; exit 1; }
+            echo "All worker startup files, compiled artifacts, and workspace dependencies are present."
+          '
+
+      - name: Verify worker safe startup failure on missing credentials
+        run: |
+          echo "Verifying worker fails closed safely without credentials..."
+          OUTPUT=$(docker run --rm watchtube-worker:ci-test 2>&1 || true)
+          echo "Worker output on empty credentials:"
+          echo "$OUTPUT"
+          echo "$OUTPUT" | grep -q "DATABASE_URL is required" || {
+            echo "ERROR: Expected worker to report missing DATABASE_URL on unconfigured startup."
+            exit 1
+          }
+          echo "Worker safely halted and reported missing configuration without unhandled crashes."

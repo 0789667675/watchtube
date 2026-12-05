@@ -259,4 +259,33 @@ export class PrismaPaymentTransactionStore implements IPaymentTransactionStore {
     });
     return rows.map(mapRowToRecord);
   }
+
+  async listRecentTransactions(limit = 30): Promise<PaymentTransactionRecord[]> {
+    const safeLimit = Math.min(100, Math.max(1, Math.trunc(limit)));
+    const rows = await this.prisma.paymentTransaction.findMany({
+      orderBy: { createdAt: 'desc' },
+      take: safeLimit,
+    });
+    return rows.map(mapRowToRecord);
+  }
+
+  async listWebhookEvents(limit = 50): Promise<
+    Array<{
+      id: string;
+      provider: string;
+      webhookEventId: string;
+      providerReference: string | null;
+      paymentTransactionId: string | null;
+      payloadSha256: string;
+      reportedStatus: string | null;
+      signatureVerified: boolean;
+      processedAt: Date;
+    }>
+  > {
+    const safeLimit = Math.min(100, Math.max(1, Math.trunc(limit)));
+    return this.prisma.paymentWebhookEvent.findMany({
+      orderBy: { processedAt: 'desc' },
+      take: safeLimit,
+    });
+  }
 }

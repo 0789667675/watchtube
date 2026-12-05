@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useState } from 'react';
 import axios from 'axios';
 import { X } from 'lucide-react';
 import { apiClient, getApiErrorMessage } from '../../api/apiClient';
@@ -11,22 +11,27 @@ interface ReportModalProps {
 }
 
 export const ReportModal: React.FC<ReportModalProps> = ({ isOpen, onClose, targetId, targetType }) => {
+  if (!isOpen) return null;
+  return (
+    <ReportModalContent
+      key={`${targetType}:${targetId}`}
+      onClose={onClose}
+      targetId={targetId}
+      targetType={targetType}
+    />
+  );
+};
+
+function ReportModalContent({
+  onClose,
+  targetId,
+  targetType,
+}: Omit<ReportModalProps, 'isOpen'>) {
   const [reason, setReason] = useState('SPAM');
   const [details, setDetails] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [isSuccess, setIsSuccess] = useState(false);
   const [error, setError] = useState<string | null>(null);
-
-  useEffect(() => {
-    if (!isOpen) return;
-    setReason('SPAM');
-    setDetails('');
-    setIsSubmitting(false);
-    setIsSuccess(false);
-    setError(null);
-  }, [isOpen, targetId, targetType]);
-
-  if (!isOpen) return null;
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -119,4 +124,4 @@ export const ReportModal: React.FC<ReportModalProps> = ({ isOpen, onClose, targe
       </div>
     </div>
   );
-};
+}

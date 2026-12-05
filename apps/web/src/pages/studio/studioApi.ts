@@ -158,7 +158,13 @@ export function isStudioChannelImageUploadIntent(
 
   try {
     const url = new URL(value.uploadUrl);
-    return url.protocol === 'https:' && !url.username && !url.password;
+    const isLoopbackHttp = Boolean(
+      typeof import.meta !== 'undefined'
+      && (import.meta as { env?: { DEV?: boolean } }).env?.DEV
+      && url.protocol === 'http:'
+      && (url.hostname === '127.0.0.1' || url.hostname === 'localhost' || url.hostname === '[::1]'),
+    );
+    return (url.protocol === 'https:' || isLoopbackHttp) && !url.username && !url.password;
   } catch {
     return false;
   }
@@ -188,7 +194,7 @@ export function isStudioCommentPage(value: unknown): value is StudioCommentPage 
     && Number.isInteger(value.page) && Number(value.page) >= 1
     && Number.isInteger(value.limit) && Number(value.limit) >= 1 && Number(value.limit) <= 50
     && Number.isInteger(value.total) && Number(value.total) >= 0
-    && Number.isInteger(value.totalPages) && Number(value.totalPages) >= 1
+    && Number.isInteger(value.totalPages) && Number(value.totalPages) >= (Number(value.total) === 0 ? 0 : 1)
     && value.comments.length <= Number(value.limit)
     && value.comments.every((comment: unknown) =>
       isRecord(comment)

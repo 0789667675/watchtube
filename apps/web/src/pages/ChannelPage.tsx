@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import axios from 'axios';
 import { CheckCircle2, Flag } from 'lucide-react';
-import { useParams } from 'react-router-dom';
+import { useParams, useSearchParams } from 'react-router-dom';
 import { apiClient, getApiErrorMessage } from '../api/apiClient';
 import { SignInLink } from '../components/account/SignInLink';
 import { ReportModal } from '../components/modals/ReportModal';
@@ -13,12 +13,18 @@ interface ChannelPageData extends ViewerChannel {
   id: string;
   subscriberCount: number;
   videos: Omit<ViewerVideo, 'channel'>[];
+  pagination: {
+    page: number;
+    limit: number;
+    hasMore: boolean;
+  };
 }
 
 type SubscriptionState = 'loading' | 'subscribed' | 'not-subscribed' | 'signed-out' | 'unavailable';
 
 interface ChannelResult {
   handle: string;
+  page: number;
   requestNumber: number;
   channel?: ChannelPageData;
   error?: string;
@@ -42,10 +48,18 @@ function safeChannelImageUrl(value: string | null | undefined): string | null {
 
 export function ChannelPage() {
   const { handle = '' } = useParams();
+  return <ChannelPageContent key={handle} handle={handle} />;
+}
+
+function ChannelPageContent({ handle }: { handle: string }) {
+  const [searchParams, setSearchParams] = useSearchParams();
+  const parsedPage = Number(searchParams.get('page') ?? '1');
+  const page = Number.isSafeInteger(parsedPage) && parsedPage >= 1 && parsedPage <= 1000 ? parsedPage : 1;
   const [requestNumber, setRequestNumber] = useState(0);
   const [channelResult, setChannelResult] = useState<ChannelResult>();
   const channelResultIsCurrent = channelResult?.handle === handle
-    && channelResult.requestNumber === requestNumber;
+    && channelResult.requestNumber === requestNumber
+    && channelResult.page === page;
   const channel = channelResultIsCurrent ? channelResult.channel ?? null : null;
   const isLoading = !channelResultIsCurrent;
   const error = channelResultIsCurrent ? channelResult.error ?? null : null;
@@ -59,19 +73,18 @@ export function ChannelPage() {
   const [isReportOpen, setIsReportOpen] = useState(false);
 
   useEffect(() => {
-    setSubscriptionError(null);
-    setIsReportOpen(false);
-  }, [handle]);
-
-  useEffect(() => {
     const controller = new AbortController();
 
-    apiClient.get<ChannelPageData>(`/api/v1/channels/${encodeURIComponent(handle)}`, { signal: controller.signal })
-      .then(({ data }) => setChannelResult({ handle, requestNumber, channel: data }))
+    apiClient.get<ChannelPageData>(`/api/v1/channels/${encodeURIComponent(handle)}`, {
+      params: { page, limit: 12 },
+      signal: controller.signal,
+    })
+      .then(({ data }) => setChannelResult({ handle, page, requestNumber, channel: data }))
       .catch((requestError: unknown) => {
         if (!controller.signal.aborted) {
           setChannelResult({
             handle,
+            page,
             requestNumber,
             error: getApiErrorMessage(requestError, 'This channel could not be loaded.'),
           });
@@ -79,7 +92,7 @@ export function ChannelPage() {
       });
 
     return () => controller.abort();
-  }, [handle, requestNumber]);
+  }, [handle, page, requestNumber]);
 
   useEffect(() => {
     if (!channel?.id) return;
@@ -143,8 +156,18 @@ export function ChannelPage() {
   };
 
   const channelVideos = channel?.videos.map((video) => ({ ...video, channel })) ?? [];
+  const channelHasMore = channel?.pagination?.hasMore ?? false;
   const bannerUrl = safeChannelImageUrl(channel?.bannerUrl);
   const avatarUrl = safeChannelImageUrl(channel?.avatarUrl);
+
+  const goToChannelPage = (nextPage: number) => {
+    setSearchParams((current) => {
+      const next = new URLSearchParams(current);
+      if (nextPage === 1) next.delete('page');
+      else next.set('page', String(nextPage));
+      return next;
+    });
+  };
 
   return (
     <section className="mx-auto w-full max-w-[1600px] px-4 py-6 sm:px-6 lg:px-8">
@@ -242,9 +265,32 @@ export function ChannelPage() {
             {channelVideos.length === 0 ? (
               <EmptyState title="No public videos yet" message="Videos this channel makes public will appear here." />
             ) : (
-              <div className="grid grid-cols-1 gap-x-5 gap-y-8 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4">
-                {channelVideos.map((video) => <VideoCard key={video.id} video={video} />)}
-              </div>
+              <>
+                <div className="grid grid-cols-1 gap-x-5 gap-y-8 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4">
+                  {channelVideos.map((video) => <VideoCard key={video.id} video={video} />)}
+                </div>
+                <nav aria-label="Channel pages" className="mt-8 flex items-center justify-center gap-3">
+                  {page > 1 && (
+                    <button
+                      type="button"
+                      onClick={() => goToChannelPage(page - 1)}
+                      className="min-h-11 rounded-control border border-border px-4 py-2 text-sm font-semibold"
+                    >
+                      Previous
+                    </button>
+                  )}
+                  <span className="text-sm text-text-muted">Page {page}</span>
+                  {channelHasMore && (
+                    <button
+                      type="button"
+                      onClick={() => goToChannelPage(page + 1)}
+                      className="min-h-11 rounded-control border border-border px-4 py-2 text-sm font-semibold"
+                    >
+                      Next
+                    </button>
+                  )}
+                </nav>
+              </>
             )}
           </section>
         </>

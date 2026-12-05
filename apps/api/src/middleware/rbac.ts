@@ -46,6 +46,12 @@ export const requirePermission = (permission: Permission) => {
               permissions: true,
             },
           },
+          moderatorProfile: {
+            select: {
+              status: true,
+              permissions: true,
+            },
+          },
         },
       });
 
@@ -63,6 +69,7 @@ export const requirePermission = (permission: Permission) => {
           status: user.status,
           permissions: user.adminPosition?.permissions ?? [],
           positionStatus: user.adminPosition?.status,
+          moderatorStatus: user.moderatorProfile?.status,
         },
         permission,
       );

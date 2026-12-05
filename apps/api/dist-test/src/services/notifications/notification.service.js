@@ -4,6 +4,7 @@ exports.FinancialNotificationConsumer = exports.NotificationService = void 0;
 exports.getNotificationService = getNotificationService;
 exports.setNotificationService = setNotificationService;
 const email_1 = require("../email");
+const currencies_1 = require("../finance/currencies");
 function formatRwfCents(amountCents) {
     // Minor units to major string with thousands separators
     const amount = Number(amountCents);
@@ -92,17 +93,19 @@ class FinancialNotificationConsumer {
                 if (!recipientUserId && event.payerUserId) {
                     recipientUserId = event.payerUserId;
                 }
+                const curr = event.currency || currencies_1.DEFAULT_LEGACY_CURRENCY;
                 const amountStr = formatRwfCents(event.amountCents);
+                const amountDisplay = (0, currencies_1.formatMonetaryAmount)(event.amountCents, curr);
                 if (recipientUserId) {
                     await this.notificationService.createNotification({
                         userId: recipientUserId,
                         type: 'PAYMENT_RECEIVED',
                         title: 'Payment Received',
-                        message: `Received ${amountStr} RWF via ${event.provider} for ${channelName}.`,
+                        message: `Received ${amountDisplay} via ${event.provider} for ${channelName}.`,
                         metadata: {
                             transactionId: event.transactionId,
                             amountCents: event.amountCents.toString(),
-                            currency: event.currency,
+                            currency: curr,
                             provider: event.provider,
                             providerReference: event.providerReference,
                         },
@@ -115,6 +118,8 @@ class FinancialNotificationConsumer {
                             recipientEmail,
                             channelName,
                             amountRwf: amountStr,
+                            currency: curr,
+                            formattedAmount: amountDisplay,
                             provider: event.provider,
                             transactionId: event.providerReference || event.transactionId,
                         }));
@@ -126,16 +131,18 @@ class FinancialNotificationConsumer {
                 if (!event.creatorUserId)
                     break;
                 const creatorUserId = event.creatorUserId;
+                const curr = event.currency || currencies_1.DEFAULT_LEGACY_CURRENCY;
                 const amountStr = formatRwfCents(event.amountCents);
+                const amountDisplay = (0, currencies_1.formatMonetaryAmount)(event.amountCents, curr);
                 await this.notificationService.createNotification({
                     userId: creatorUserId,
                     type: 'WITHDRAWAL_REQUESTED',
                     title: 'Withdrawal Requested',
-                    message: `Withdrawal of ${amountStr} RWF to ${event.provider} (${event.recipientPhoneMasked}) has been requested.`,
+                    message: `Withdrawal of ${amountDisplay} to ${event.provider} (${event.recipientPhoneMasked}) has been requested.`,
                     metadata: {
                         payoutId: event.payoutId,
                         amountCents: event.amountCents.toString(),
-                        currency: event.currency,
+                        currency: curr,
                         provider: event.provider,
                         recipientPhoneMasked: event.recipientPhoneMasked,
                     },
@@ -152,6 +159,8 @@ class FinancialNotificationConsumer {
                         recipientEmail: email,
                         channelName,
                         amountRwf: amountStr,
+                        currency: curr,
+                        formattedAmount: amountDisplay,
                         provider: event.provider,
                         maskedPhone: event.recipientPhoneMasked,
                         payoutId: event.payoutId,
@@ -163,16 +172,18 @@ class FinancialNotificationConsumer {
                 if (!event.creatorUserId)
                     break;
                 const creatorUserId = event.creatorUserId;
+                const curr = event.currency || currencies_1.DEFAULT_LEGACY_CURRENCY;
                 const amountStr = formatRwfCents(event.amountCents);
+                const amountDisplay = (0, currencies_1.formatMonetaryAmount)(event.amountCents, curr);
                 await this.notificationService.createNotification({
                     userId: creatorUserId,
                     type: 'WITHDRAWAL_DISPATCHED',
                     title: 'Withdrawal Dispatched',
-                    message: `Withdrawal of ${amountStr} RWF has been successfully transferred to ${event.provider} (${event.recipientPhoneMasked}).`,
+                    message: `Withdrawal of ${amountDisplay} has been successfully transferred to ${event.provider} (${event.recipientPhoneMasked}).`,
                     metadata: {
                         payoutId: event.payoutId,
                         amountCents: event.amountCents.toString(),
-                        currency: event.currency,
+                        currency: curr,
                         provider: event.provider,
                         providerReference: event.providerReference,
                         recipientPhoneMasked: event.recipientPhoneMasked,
@@ -190,6 +201,8 @@ class FinancialNotificationConsumer {
                         recipientEmail: email,
                         channelName,
                         amountRwf: amountStr,
+                        currency: curr,
+                        formattedAmount: amountDisplay,
                         provider: event.provider,
                         maskedPhone: event.recipientPhoneMasked,
                         providerReference: event.providerReference,
@@ -201,16 +214,18 @@ class FinancialNotificationConsumer {
                 if (!event.creatorUserId)
                     break;
                 const creatorUserId = event.creatorUserId;
+                const curr = event.currency || currencies_1.DEFAULT_LEGACY_CURRENCY;
                 const amountStr = formatRwfCents(event.amountCents);
+                const amountDisplay = (0, currencies_1.formatMonetaryAmount)(event.amountCents, curr);
                 await this.notificationService.createNotification({
                     userId: creatorUserId,
                     type: 'WITHDRAWAL_FAILED',
                     title: 'Withdrawal Failed',
-                    message: `Withdrawal of ${amountStr} RWF could not be completed (${event.reason}). All reserved funds were restored to your wallet.`,
+                    message: `Withdrawal of ${amountDisplay} could not be completed (${event.reason}). All reserved funds were restored to your wallet.`,
                     metadata: {
                         payoutId: event.payoutId,
                         amountCents: event.amountCents.toString(),
-                        currency: event.currency,
+                        currency: curr,
                         provider: event.provider,
                         recipientPhoneMasked: event.recipientPhoneMasked,
                         reason: event.reason,
@@ -228,6 +243,8 @@ class FinancialNotificationConsumer {
                         recipientEmail: email,
                         channelName,
                         amountRwf: amountStr,
+                        currency: curr,
+                        formattedAmount: amountDisplay,
                         provider: event.provider,
                         maskedPhone: event.recipientPhoneMasked,
                         reason: event.reason,
@@ -246,17 +263,18 @@ class FinancialNotificationConsumer {
                     }
                 }
                 if (recipientUserId) {
-                    const amountStr = formatRwfCents(event.amountCents);
+                    const curr = event.currency || currencies_1.DEFAULT_LEGACY_CURRENCY;
+                    const amountDisplay = (0, currencies_1.formatMonetaryAmount)(event.amountCents, curr);
                     await this.notificationService.createNotification({
                         userId: recipientUserId,
                         type: 'REVENUE_ATTRIBUTED',
                         title: 'Advertising Revenue Credited',
-                        message: `Your channel "${channelName}" was credited ${amountStr} RWF for advertising revenue.`,
+                        message: `Your channel "${channelName}" was credited ${amountDisplay} for advertising revenue.`,
                         metadata: {
                             attributionLineId: event.attributionLineId,
                             reportId: event.reportId,
                             amountCents: event.amountCents.toString(),
-                            currency: event.currency,
+                            currency: curr,
                             provider: event.provider,
                         },
                     });

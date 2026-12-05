@@ -28,11 +28,15 @@ model User {
   id           String     @id @default(uuid()) @db.Uuid
   email        String     @unique
   passwordHash String
+  emailVerifiedAt DateTime?
   role         Role       @default(VIEWER)
   status       UserStatus @default(GOOD_STANDING)
   createdAt    DateTime   @default(now())
   updatedAt    DateTime   @updatedAt
   channels     Channel[]
+  authSessions AuthSession[]
+  passwordResetTokens PasswordResetToken[]
+  emailVerificationTokens EmailVerificationToken[]
   likes        VideoLike[]
   subscriptions Subscription[] @relation("UserSubscriptions")
   comments     Comment[]
@@ -48,6 +52,10 @@ model User {
   adminPosition AdminPosition? @relation("UserAdminPosition")
   sentAdminInvitations AdminInvitation[] @relation("AdminInvitedBy")
   acceptedAdminInvitation AdminInvitation? @relation("AdminAcceptedBy")
+  moderatorProfile ModeratorProfile?
+  sentModeratorInvitations ModeratorInvitation[] @relation("ModeratorInvitedBy")
+  acceptedModeratorInvitation ModeratorInvitation? @relation("ModeratorAcceptedBy")
+  assignedModeratorReports Report[] @relation("ModeratorAssignedReports")
   assignedSupportCases SupportCase[] @relation("AssignedAdminCases")
   createdSupportCases SupportCase[] @relation("CreatedSupportCases")
   resolvedSupportCases SupportCase[] @relation("ResolvedSupportCases")
@@ -62,6 +70,45 @@ model User {
   notificationPreference NotificationPreference?
 }
 
+model AuthSession {
+  id           String   @id @default(uuid()) @db.Uuid
+  userId       String   @db.Uuid
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  tokenHash    String   @unique
+  ipHash       String?
+  userAgent    String?
+  expiresAt    DateTime
+  revokedAt    DateTime?
+  lastUsedAt   DateTime @default(now())
+  createdAt    DateTime @default(now())
+
+  @@index([userId, revokedAt, expiresAt])
+}
+
+model PasswordResetToken {
+  id        String   @id @default(uuid()) @db.Uuid
+  userId    String   @db.Uuid
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  tokenHash String   @unique
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime @default(now())
+
+  @@index([userId, expiresAt, usedAt])
+}
+
+model EmailVerificationToken {
+  id        String   @id @default(uuid()) @db.Uuid
+  userId    String   @db.Uuid
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  tokenHash String   @unique
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime @default(now())
+
+  @@index([userId, expiresAt, usedAt])
+}
+
 model LegacyUser {
   id        String   @id @db.Text
   email     String   @unique @db.Text
@@ -74,28 +121,42 @@ model LegacyUser {
 }
 
 model Channel {
-  id              String   @id @default(uuid()) @db.Uuid
-  userId          String   @db.Uuid
-  user            User     @relation(fields: [userId], references: [id])
-  handle          String   @unique
-  name            String
-  description     String?
-  avatarUrl       String?
-  bannerUrl       String?
-  subscriberCount Int      @default(0)
-  isVerified      Boolean  @default(false)
-  createdAt       DateTime @default(now())
-  videos          Video[]
-  transactions    WalletTransaction[]
-  adEvents        AdEvent[]
-  subscribers     Subscription[] @relation("ChannelSubscribers")
-  isMonetized     Boolean @default(false)
-  wtppApplication WtppApplication?
-  supportCases    SupportCase[]
+  id                        String                   @id @default(uuid()) @db.Uuid
+  userId                    String                   @db.Uuid
+  user                      User                     @relation(fields: [userId], references: [id])
+  handle                    String                   @unique
+  name                      String
+  description               String?
+  avatarUrl                 String?
+  bannerUrl                 String?
+  subscriberCount           Int                      @default(0)
+  isVerified                Boolean                  @default(false)
+  createdAt                 DateTime                 @default(now())
+  videos                    Video[]
+  transactions              WalletTransaction[]
+  adEvents                  AdEvent[]
+  subscribers               Subscription[]           @relation("ChannelSubscribers")
+  isMonetized               Boolean                  @default(false)
+  wtppApplication           WtppApplication?
+  supportCases              SupportCase[]
   paymentTransactions       PaymentTransaction[]
   adRevenueAttributionLines AdRevenueAttributionLine[]
+  walletPreference          ChannelWalletPreference?
 
   @@unique([userId])
+}
+
+model ChannelWalletPreference {
+  id               String   @id @default(uuid()) @db.Uuid
+  channelId        String   @unique @db.Uuid
+  channel          Channel  @relation(fields: [channelId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  earningsCurrency String   @default("USD") @db.VarChar(10)
+  designatedById   String?  @db.Uuid
+  reason           String?
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  @@index([earningsCurrency])
 }
 
 enum VideoStatus {
@@ -212,10 +273,13 @@ model WalletTransaction {
   transactionType  TransactionType
   amountCents      BigInt
   balanceAfterCents BigInt
+  currency         String          @default("RWF") @db.VarChar(10)
   referenceId      String          @unique
   createdAt        DateTime        @default(now())
   status           WalletStatus    @default(PENDING)
   adRevenueAttributionLine AdRevenueAttributionLine?
+
+  @@index([channelId, currency, createdAt])
 }
 
 model VideoLike {
@@ -321,8 +385,12 @@ model Report {
   reason      ReportReason
   details     String?
   status      ReportStatus     @default(OPEN)
+  assignedModeratorId String?  @db.Uuid
+  assignedModerator User?      @relation("ModeratorAssignedReports", fields: [assignedModeratorId], references: [id], onDelete: SetNull)
   createdAt   DateTime         @default(now())
   resolvedAt  DateTime?
+
+  @@index([assignedModeratorId, status, createdAt])
 }
 
 enum CopyrightClaimStatus {
@@ -426,6 +494,26 @@ model AdEvent {
   @@index([createdAt])
 }
 
+enum ProviderSettlementStatus {
+  ESTIMATED
+  CONFIRMED
+  PAYMENT_INITIATED
+  PARTIAL_RECEIVED
+  FUNDS_RECEIVED
+  CONVERTED
+  ALLOCATION_READY
+  ALLOCATED
+  DISPUTED
+}
+
+enum ProviderReconciliationStatus {
+  UNRECONCILED
+  PENDING_EVIDENCE
+  PARTIAL_DISCREPANCY
+  RECONCILED
+  DISCREPANCY_DETECTED
+}
+
 enum ReconStatus {
   ESTIMATED
   REPORTED
@@ -433,16 +521,142 @@ enum ReconStatus {
   DISTRIBUTED
 }
 
+model ProviderSettlement {
+  id                           String                       @id @default(uuid()) @db.Uuid
+  provider                     String
+  providerAccountRef           String                       @default("")
+  providerSettlementRef        String
+  periodMonth                  String                       @db.VarChar(7)
+  settlementCurrency           String                       @db.VarChar(10)
+  reportedGrossRevenueUnits    BigInt
+  providerFeeUnits             BigInt                       @default(0)
+  providerFeeCurrency          String                       @db.VarChar(10)
+  invalidTrafficDeductionUnits BigInt                       @default(0)
+  otherDeductionUnits          BigInt                       @default(0)
+  netSettlementAmountUnits     BigInt
+  settlementStatus             ProviderSettlementStatus     @default(ESTIMATED)
+  reconciliationStatus         ProviderReconciliationStatus @default(UNRECONCILED)
+  conversionStatus             String                       @default("NOT_REQUIRED") @db.VarChar(30)
+  reportedAt                   DateTime?
+  confirmedAt                  DateTime?
+  expectedPaymentDate          DateTime?
+  settlementDate               DateTime?
+  actualReceivedAmountUnits    BigInt?
+  actualReceivedCurrency       String?                      @db.VarChar(10)
+  actualReceivedAt             DateTime?
+  bankReference                String?
+  supportingEvidenceRef        String?
+  discrepancyAmountUnits       BigInt                       @default(0)
+  discrepancyNotes             String?
+  importMetadata               Json?
+  notes                        String?
+  createdAt                    DateTime                     @default(now())
+  updatedAt                    DateTime                     @updatedAt
+  conversions                  ActualCurrencyConversion[]
+  reconciliations              RevenueReconciliation[]
+  attributionLines             AdRevenueAttributionLine[]
+  events                       ProviderSettlementEvent[]
+
+  @@unique([provider, providerAccountRef, periodMonth, providerSettlementRef], map: "uq_provider_settlement_ref")
+  @@index([periodMonth, provider], map: "ProviderSettlement_periodMonth_provider_idx")
+  @@index([settlementStatus, reconciliationStatus], map: "ProviderSettlement_status_recon_idx")
+  @@index([settlementCurrency, createdAt], map: "ProviderSettlement_currency_createdAt_idx")
+}
+
+model ProviderSettlementEvent {
+  id             String             @id @default(uuid()) @db.Uuid
+  settlementId   String             @db.Uuid
+  settlement     ProviderSettlement @relation(fields: [settlementId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  eventType      String             @db.VarChar(40)
+  previousStatus String?            @db.VarChar(30)
+  newStatus      String?            @db.VarChar(30)
+  actorId        String?            @db.Uuid
+  actorRole      String?            @db.VarChar(30)
+  reason         String?
+  payload        Json?
+  createdAt      DateTime           @default(now())
+
+  @@index([settlementId, createdAt])
+  @@index([eventType, createdAt])
+}
+
+model ActualCurrencyConversion {
+  id                     String                 @id @default(uuid()) @db.Uuid
+  settlementId           String?                @db.Uuid
+  settlement             ProviderSettlement?    @relation(fields: [settlementId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  reconciliationId       String?                @db.Uuid
+  reconciliation         RevenueReconciliation? @relation(fields: [reconciliationId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  sourceCurrency         String                 @db.VarChar(10)
+  sourceAmountUnits      BigInt
+  destinationCurrency    String                 @db.VarChar(10)
+  destinationAmountUnits BigInt
+  actualExchangeRate     String                 @db.VarChar(60)
+  rateNumerator          BigInt
+  rateDenominator        BigInt
+  rateDirection          String                 @db.VarChar(30)
+  conversionTimestamp    DateTime
+  conversionSource       String
+  conversionFeeUnits     BigInt                 @default(0)
+  conversionFeeCurrency  String                 @db.VarChar(10)
+  externalTransactionRef String
+  supportingEvidenceRef  String
+  verificationStatus     String                 @default("VERIFIED") @db.VarChar(30)
+  notes                  String?
+  createdAt              DateTime               @default(now())
+
+  @@index([settlementId])
+  @@index([reconciliationId])
+  @@index([externalTransactionRef])
+  @@index([sourceCurrency, destinationCurrency])
+}
+
 model RevenueReconciliation {
-  id                        String      @id @default(uuid()) @db.Uuid
-  monthYear                 String
-  grossProviderRevenueCents BigInt
-  platformShareCents        BigInt
-  creatorPoolCents          BigInt
-  status                    ReconStatus @default(ESTIMATED)
-  finalizedAt               DateTime?
-  createdAt                 DateTime    @default(now())
-  attributionLines          AdRevenueAttributionLine[]
+  id                           String                       @id @default(uuid()) @db.Uuid
+  monthYear                    String
+  grossProviderRevenueCents    BigInt
+  platformShareCents           BigInt
+  creatorPoolCents             BigInt
+  currency                     String                       @default("RWF") @db.VarChar(10)
+  providerSettlementId         String?                      @db.Uuid
+  providerSettlement           ProviderSettlement?          @relation(fields: [providerSettlementId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  revisionNumber               Int                          @default(1)
+  supersedesReconciliationId   String?                      @db.Uuid
+  supersedesReconciliation     RevenueReconciliation?       @relation("ReconciliationCorrections", fields: [supersedesReconciliationId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  supersededByReconciliations  RevenueReconciliation[]      @relation("ReconciliationCorrections")
+  status                       ReconStatus                  @default(ESTIMATED)
+  finalizedAt                  DateTime?
+  createdAt                    DateTime                     @default(now())
+  attributionLines             AdRevenueAttributionLine[]
+  actualCurrencyConversions    ActualCurrencyConversion[]
+  events                       RevenueReconciliationEvent[]
+
+  @@index([monthYear, currency])
+  @@index([providerSettlementId])
+  @@index([supersedesReconciliationId])
+}
+
+model RevenueReconciliationEvent {
+  id                         String                @id @default(uuid()) @db.Uuid
+  reconciliationId           String                @db.Uuid
+  reconciliation             RevenueReconciliation @relation(fields: [reconciliationId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  version                    Int                   @default(1)
+  eventType                  String                @db.VarChar(40)
+  previousStatus             ReconStatus?
+  newStatus                  ReconStatus
+  grossProviderRevenueCents  BigInt
+  platformShareCents         BigInt
+  creatorPoolCents           BigInt
+  currency                   String                @db.VarChar(10)
+  providerSettlementId       String?               @db.Uuid
+  supersedesReconciliationId String?               @db.Uuid
+  actorId                    String?               @db.Uuid
+  actorRole                  String?               @db.VarChar(30)
+  reason                     String?
+  metadata                   Json?
+  createdAt                  DateTime              @default(now())
+
+  @@index([reconciliationId, createdAt])
+  @@index([eventType, createdAt])
 }
 
 enum EscrowStatus {
@@ -453,15 +667,40 @@ enum EscrowStatus {
 }
 
 model EscrowHold {
-  id              String         @id @default(uuid()) @db.Uuid
-  videoId         String         @db.Uuid
-  video           Video          @relation(fields: [videoId], references: [id])
-  claimId         String         @unique @db.Uuid
-  claim           CopyrightClaim @relation(fields: [claimId], references: [id])
-  heldAmountCents BigInt         @default(0)
-  status          EscrowStatus   @default(HELD)
-  createdAt       DateTime       @default(now())
+  id              String            @id @default(uuid()) @db.Uuid
+  videoId         String            @db.Uuid
+  video           Video             @relation(fields: [videoId], references: [id])
+  claimId         String            @unique @db.Uuid
+  claim           CopyrightClaim    @relation(fields: [claimId], references: [id])
+  heldAmountCents BigInt            @default(0)
+  currency        String            @default("RWF") @db.VarChar(10)
+  status          EscrowStatus      @default(HELD)
+  createdAt       DateTime          @default(now())
   resolvedAt      DateTime?
+  events          EscrowHoldEvent[]
+
+  @@index([status, currency])
+}
+
+model EscrowHoldEvent {
+  id               String        @id @default(uuid()) @db.Uuid
+  escrowHoldId     String        @db.Uuid
+  escrowHold       EscrowHold    @relation(fields: [escrowHoldId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  eventType        String        @db.VarChar(40)
+  previousStatus   EscrowStatus?
+  newStatus        EscrowStatus
+  amountDeltaCents BigInt        @default(0)
+  heldAfterCents   BigInt
+  currency         String        @db.VarChar(10)
+  actorId          String?       @db.Uuid
+  actorRole        String?       @db.VarChar(30)
+  referenceId      String?
+  reason           String?
+  metadata         Json?
+  createdAt        DateTime      @default(now())
+
+  @@index([escrowHoldId, createdAt])
+  @@index([eventType, createdAt])
 }
 
 model AdProviderConfig {
@@ -518,6 +757,46 @@ enum InvitationStatus {
   ACCEPTED
   EXPIRED
   REVOKED
+}
+
+enum ModeratorAccountStatus {
+  ACTIVE
+  SUSPENDED
+  REVOKED
+}
+
+model ModeratorProfile {
+  id              String                 @id @default(uuid()) @db.Uuid
+  userId          String                 @unique @db.Uuid
+  user            User                   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  status          ModeratorAccountStatus @default(ACTIVE)
+  assignment      String
+  responsibilities String[]              @default([])
+  permissions     String[]               @default([])
+  createdAt       DateTime               @default(now())
+  updatedAt       DateTime               @updatedAt
+
+  @@index([status, createdAt])
+}
+
+model ModeratorInvitation {
+  id                String           @id @default(uuid()) @db.Uuid
+  email             String
+  assignment        String
+  responsibilities  String[]         @default([])
+  permissions       String[]         @default([])
+  tokenHash         String           @unique
+  status            InvitationStatus @default(PENDING)
+  invitedById       String           @db.Uuid
+  invitedBy         User             @relation("ModeratorInvitedBy", fields: [invitedById], references: [id])
+  acceptedById      String?          @unique @db.Uuid
+  acceptedBy        User?            @relation("ModeratorAcceptedBy", fields: [acceptedById], references: [id])
+  expiresAt         DateTime
+  createdAt         DateTime         @default(now())
+  updatedAt         DateTime         @updatedAt
+
+  @@index([email])
+  @@index([status])
 }
 
 model AdminInvitation {
@@ -756,7 +1035,7 @@ model PaymentWebhookEvent {
   webhookEventId       String
   providerReference    String?
   paymentTransactionId String?                   @db.Uuid
-  paymentTransaction   PaymentTransaction?       @relation(fields: [paymentTransactionId], references: [id], onDelete: SetNull)
+  paymentTransaction   PaymentTransaction?       @relation(fields: [paymentTransactionId], references: [id], onDelete: Restrict, onUpdate: Restrict)
   payloadSha256        String
   reportedStatus       PaymentTransactionStatus?
   signatureVerified    Boolean                   @default(true)
@@ -781,6 +1060,8 @@ model AdRevenueAttributionLine {
   id                           String                     @id @default(uuid()) @db.Uuid
   reconciliationId             String                     @db.Uuid
   reconciliation               RevenueReconciliation      @relation(fields: [reconciliationId], references: [id])
+  providerSettlementId         String?                    @db.Uuid
+  providerSettlement           ProviderSettlement?        @relation(fields: [providerSettlementId], references: [id], onDelete: Restrict, onUpdate: Restrict)
   provider                     String
   periodMonth                  String
   externalReportId             String
@@ -794,6 +1075,10 @@ model AdRevenueAttributionLine {
   providerFeeCents             BigInt                     @default(0)
   invalidTrafficDeductionCents BigInt                     @default(0)
   verifiedNetRevenueCents      BigInt
+  currency                     String                     @default("RWF") @db.VarChar(10)
+  originalCurrency             String?                    @db.VarChar(10)
+  originalGrossRevenue         BigInt?
+  originalNetRevenue           BigInt?
   appliedCreatorShareBps       Int
   appliedShortsRateBps         Int?
   standardCreatorShareCents    BigInt
@@ -808,7 +1093,9 @@ model AdRevenueAttributionLine {
 
   @@unique([provider, periodMonth, externalReportId])
   @@index([reconciliationId])
+  @@index([providerSettlementId])
   @@index([channelId, periodMonth])
+  @@index([channelId, currency, periodMonth])
   @@index([videoId, periodMonth])
 }
 

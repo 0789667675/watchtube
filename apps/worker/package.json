@@ -8,7 +8,7 @@
     "dev": "node scripts/dev-local.cjs",
     "storage:check": "node scripts/storage-check.cjs",
     "media:check": "node scripts/media-check.cjs",
-    "test": "node -r ts-node/register --test tests/worker.reliability.test.ts tests/worker.emailOutbox.test.ts",
+    "test": "node -r ts-node/register --test --test-concurrency=1 tests/worker.reliability.test.ts tests/worker.emailOutbox.test.ts",
     "start": "node scripts/start.cjs"
   },
   "dependencies": {

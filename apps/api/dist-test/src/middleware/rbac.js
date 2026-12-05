@@ -44,6 +44,12 @@ const requirePermission = (permission) => {
                             permissions: true,
                         },
                     },
+                    moderatorProfile: {
+                        select: {
+                            status: true,
+                            permissions: true,
+                        },
+                    },
                 },
             });
             if (!user) {
@@ -57,6 +63,7 @@ const requirePermission = (permission) => {
                 status: user.status,
                 permissions: user.adminPosition?.permissions ?? [],
                 positionStatus: user.adminPosition?.status,
+                moderatorStatus: user.moderatorProfile?.status,
             }, permission);
             if (!allowed) {
                 return res.status(403).json({

@@ -1,0 +1,53 @@
+# ==============================================================================
+# WATCHTUBE WORKER DOCKERIGNORE
+# Excludes local environments, caches, and non-worker source trees from context
+# ==============================================================================
+
+# Version control and editor
+.git
+.github
+.gitignore
+.idea
+.vscode
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+
+# Dependencies and lockfile stores (re-installed in container)
+node_modules
+.pnpm-store
+.cache
+coverage
+*.tsbuildinfo
+
+# Environment configuration and secrets (CRITICAL: never copy into image)
+.env
+.env.*
+.env.local
+!.env.example
+
+# Non-worker application source code and build output
+# (package.json manifests remain accessible so pnpm lockfile matches)
+apps/web/src
+apps/web/public
+apps/web/dist
+apps/web/dist-test
+apps/web/tests
+apps/api/src
+apps/api/dist
+apps/api/dist-test
+apps/api/tests
+apps/mobile/src
+apps/mobile/tests
+apps/mobile/.expo
+tools/backup-system
+
+# Temporary files and logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+pnpm-debug.log*
+tmp
+temp
+.temp

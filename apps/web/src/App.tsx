@@ -13,8 +13,10 @@ import { AcceptInvitationPage } from './pages/auth/AcceptInvitationPage';
 import { StudioLayout } from './pages/studio/StudioLayout';
 import { ContentPage } from './pages/studio/ContentPage';
 import { MonetizationPage } from './pages/studio/MonetizationPage';
-import { AdminDashboard } from './pages/admin/AdminDashboard';
-import { RevenuePage } from './pages/admin/RevenuePage';
+import { FounderPortal } from './pages/admin/FounderPortal';
+import { PartnerAdminPortal } from './pages/admin/PartnerAdminPortal';
+import { ModeratorPortal } from './pages/admin/ModeratorPortal';
+import { ADMIN_ROUTES } from './config/adminRoutes';
 import { DashboardPage } from './pages/studio/DashboardPage';
 import { ChannelPage } from './pages/ChannelPage';
 import { SettingsPage } from './pages/studio/SettingsPage';
@@ -22,6 +24,7 @@ import { CommentsPage } from './pages/studio/CommentsPage';
 import { AuthProvider } from './auth/AuthProvider';
 import { RequireAuth } from './auth/RequireAuth';
 import { ProfilePage } from './pages/ProfilePage';
+import { PasswordResetPage } from './pages/auth/PasswordResetPage';
 
 function App() {
   return (
@@ -45,6 +48,8 @@ function App() {
             <Route path="login" element={<LoginPage />} />
             <Route path="register" element={<RegisterPage />} />
             <Route path="accept-invite" element={<AcceptInvitationPage />} />
+            <Route path="accept-moderator-invite" element={<AcceptInvitationPage />} />
+            <Route path="reset-password" element={<PasswordResetPage />} />
           </Route>
 
           <Route path="/studio" element={<RequireAuth><StudioLayout /></RequireAuth>}>
@@ -54,8 +59,9 @@ function App() {
             <Route path="comments" element={<CommentsPage />} />
             <Route path="settings" element={<SettingsPage />} />
           </Route>
-          <Route path="/admin" element={<RequireAuth><AdminDashboard /></RequireAuth>} />
-          <Route path="/admin/revenue" element={<RequireAuth><RevenuePage /></RequireAuth>} />
+          <Route path={ADMIN_ROUTES.FOUNDER_PORTAL} element={<RequireAuth><FounderPortal /></RequireAuth>} />
+          <Route path={ADMIN_ROUTES.PARTNER_ADMIN_PORTAL} element={<RequireAuth><PartnerAdminPortal /></RequireAuth>} />
+          <Route path={ADMIN_ROUTES.MODERATOR_PORTAL} element={<RequireAuth><ModeratorPortal /></RequireAuth>} />
         </Routes>
       </AuthProvider>
     </BrowserRouter>

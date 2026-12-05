@@ -139,7 +139,7 @@ test('AdminDashboard renders shared operational queues and creator support hubs'
         { value: { theme: 'dark', toggleTheme: () => {} } },
         createElement(
           MemoryRouter,
-          { initialEntries: ['/admin'] },
+          { initialEntries: ['/x7K2mN9pQ4vL8sR3wZ6cT1yH'] },
           createElement(
             AuthContext.Provider,
             { value: mockAdminContext },
@@ -196,7 +196,7 @@ test('AdminDashboard renders CEO-only controls when authenticated as SUPER_ADMIN
         { value: { theme: 'dark', toggleTheme: () => {} } },
         createElement(
           MemoryRouter,
-          { initialEntries: ['/admin'] },
+          { initialEntries: ['/b4D8nK1vF7jQ2xM6cR9tW3pL'] },
           createElement(
             AuthContext.Provider,
             { value: mockSuperAdminContext },
@@ -210,6 +210,6 @@ test('AdminDashboard renders CEO-only controls when authenticated as SUPER_ADMIN
     assert.match(html, /SUPER_ADMIN \(Owner &amp; CEO\)/);
     assert.match(html, /CEO Overview/);
     assert.match(html, /Admin Positions \(3\)/);
-    assert.match(html, /Shorts Monetization Rates/);
+    assert.match(html, /Founder Portal \(13 Sections\)/);
   });
 });

@@ -232,5 +232,20 @@ class PrismaPaymentTransactionStore {
         });
         return rows.map(mapRowToRecord);
     }
+    async listRecentTransactions(limit = 30) {
+        const safeLimit = Math.min(100, Math.max(1, Math.trunc(limit)));
+        const rows = await this.prisma.paymentTransaction.findMany({
+            orderBy: { createdAt: 'desc' },
+            take: safeLimit,
+        });
+        return rows.map(mapRowToRecord);
+    }
+    async listWebhookEvents(limit = 50) {
+        const safeLimit = Math.min(100, Math.max(1, Math.trunc(limit)));
+        return this.prisma.paymentWebhookEvent.findMany({
+            orderBy: { processedAt: 'desc' },
+            take: safeLimit,
+        });
+    }
 }
 exports.PrismaPaymentTransactionStore = PrismaPaymentTransactionStore;

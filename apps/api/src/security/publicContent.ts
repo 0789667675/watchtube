@@ -27,6 +27,8 @@ export function publicVideoAccessWhere(): Prisma.VideoWhereInput {
   return {
     status: { in: ['READY', 'PUBLISHED'] },
     visibility: { in: ['PUBLIC', 'UNLISTED'] },
+    copyrightReviewStatus: { not: 'BLOCKED' },
+    channel: { user: { status: { notIn: ['RESTRICTED', 'SUSPENDED'] } } },
   };
 }
 

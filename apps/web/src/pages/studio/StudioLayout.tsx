@@ -73,7 +73,7 @@ export function StudioLayout() {
           <p className="text-xs font-semibold uppercase tracking-wide text-text-muted">Creator account</p>
           <p className="mt-2 truncate text-sm font-semibold" title={state.user.email}>{state.user.email}</p>
           <p className="mt-1 text-xs text-text-muted">
-            {state.user.channels.length} {state.user.channels.length === 1 ? 'channel' : 'channels'}
+            {state.user.channels.length === 1 ? '1 channel owned' : 'Channel setup required'}
           </p>
         </div>
         <nav aria-label="Studio navigation" className="flex-1 space-y-1 overflow-y-auto p-4">

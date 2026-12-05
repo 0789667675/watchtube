@@ -91,6 +91,9 @@ export const LoginPage: React.FC = () => {
           </button>
         </form>
         <p className="mt-4 text-center text-sm text-text-muted">
+          <Link to="/auth/reset-password" className="text-brand-primary hover:underline">Forgot your password?</Link>
+        </p>
+        <p className="mt-4 text-center text-sm text-text-muted">
           Need an account? <Link to="/auth/register" className="text-brand-primary">Sign up</Link>
         </p>
       </div>

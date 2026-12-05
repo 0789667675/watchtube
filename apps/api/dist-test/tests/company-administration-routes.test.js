@@ -83,6 +83,15 @@ async function startTestApp(user) {
     adminRouter.post('/management/positions/:pos/suspend', admin_1.requireSuperAdmin, (_req, res) => {
         res.status(200).json({ success: true, status: 'SUSPENDED' });
     });
+    adminRouter.post('/management/positions/:pos/sessions/revoke', admin_1.requireSuperAdmin, (_req, res) => {
+        res.status(200).json({ success: true, revokedSessionCount: 2 });
+    });
+    adminRouter.post('/management/positions/:pos/password-reset', admin_1.requireSuperAdmin, (_req, res) => {
+        res.status(201).json({ success: true, resetToken: 'one-time-reset-token' });
+    });
+    adminRouter.post('/management/invitations/:id/resend', admin_1.requireSuperAdmin, (_req, res) => {
+        res.status(200).json({ success: true, inviteToken: 'fresh-one-time-invitation-token' });
+    });
     // Operational support routes (requireAdmin)
     adminRouter.get('/cases', admin_1.requireAdmin, (_req, res) => {
         res.status(200).json({ cases: [], total: 0 });
@@ -173,6 +182,18 @@ async function startTestApp(user) {
             method: 'POST',
         });
         strict_1.default.equal(resSuspend.status, 403);
+        const resSessionRevoke = await fetch(`${baseUrl}/api/v1/admin/management/positions/1/sessions/revoke`, {
+            method: 'POST',
+        });
+        strict_1.default.equal(resSessionRevoke.status, 403);
+        const resPasswordReset = await fetch(`${baseUrl}/api/v1/admin/management/positions/1/password-reset`, {
+            method: 'POST',
+        });
+        strict_1.default.equal(resPasswordReset.status, 403);
+        const resResend = await fetch(`${baseUrl}/api/v1/admin/management/invitations/inv-1/resend`, {
+            method: 'POST',
+        });
+        strict_1.default.equal(resResend.status, 403);
     });
     (0, node_test_1.it)('SUPER_ADMIN has authorized access to CEO dashboard, financial intelligence, and invitations', async () => {
         const baseUrl = await startTestApp({ id: 'owner-ceo-1', role: 'SUPER_ADMIN' });
@@ -186,5 +207,21 @@ async function startTestApp(user) {
             body: JSON.stringify({ email: 'new@partner.com', positionNumber: 2, assignment: 'Support' }),
         });
         strict_1.default.equal(resInvite.status, 201);
+        const resSessionRevoke = await fetch(`${baseUrl}/api/v1/admin/management/positions/1/sessions/revoke`, {
+            method: 'POST',
+        });
+        strict_1.default.equal(resSessionRevoke.status, 200);
+        const resPasswordReset = await fetch(`${baseUrl}/api/v1/admin/management/positions/1/password-reset`, {
+            method: 'POST',
+        });
+        strict_1.default.equal(resPasswordReset.status, 201);
+        const resetBody = await resPasswordReset.json();
+        strict_1.default.equal(resetBody.resetToken, 'one-time-reset-token');
+        const resResend = await fetch(`${baseUrl}/api/v1/admin/management/invitations/inv-1/resend`, {
+            method: 'POST',
+        });
+        strict_1.default.equal(resResend.status, 200);
+        const resendBody = await resResend.json();
+        strict_1.default.equal(resendBody.inviteToken, 'fresh-one-time-invitation-token');
     });
 });

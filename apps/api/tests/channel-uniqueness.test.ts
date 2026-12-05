@@ -81,6 +81,7 @@ test('Channel uniqueness: rejects creation with 409 when user already owns a cha
 
   assert.equal(res.status, 409);
   const data = await res.json() as { error: string };
+  assert.equal((data as any).code, 'ONE_CHANNEL_PER_ACCOUNT');
   assert.equal(data.error, 'Each account may only have one channel.');
 });
 
@@ -104,6 +105,41 @@ test('Channel uniqueness: handles race-condition P2002 on userId with 409 accoun
   assert.equal(res.status, 409);
   const data = await res.json() as { error: string };
   assert.equal(data.error, 'Each account may only have one channel.');
+});
+
+test('Channel uniqueness: concurrent submissions are isolated and only one mock creation succeeds', async () => {
+  let createCount = 0;
+  const url = await startServer({
+    hasUserChannel: async () => false,
+    handleExists: async () => false,
+    createChannel: async (input) => {
+      createCount += 1;
+      if (createCount > 1) {
+        const error = new Error('Unique constraint failed on the fields: (`userId`)') as any;
+        error.code = 'P2002';
+        error.meta = { target: ['userId'] };
+        throw error;
+      }
+      return {
+        id: '22222222-2222-4222-8222-222222222222',
+        name: input.name,
+        handle: input.handle,
+        description: null,
+        avatarUrl: null,
+        bannerUrl: null,
+      };
+    },
+  });
+
+  const payload = JSON.stringify({ name: 'Concurrent Channel', handle: '@concurrent' });
+  const responses = await Promise.all([
+    fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: payload }),
+    fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: payload }),
+  ]);
+
+  const statuses = responses.map((response) => response.status).sort();
+  assert.deepEqual(statuses, [201, 409]);
+  assert.equal(createCount, 2);
 });
 
 test('Channel uniqueness: handles duplicate handle with 409 handle already in use', async () => {

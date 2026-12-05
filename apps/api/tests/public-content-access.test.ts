@@ -11,6 +11,8 @@ const COMMENT_ID = '22222222-2222-4222-8222-222222222222';
 const PUBLIC_VIDEO = {
   status: { in: ['READY', 'PUBLISHED'] },
   visibility: { in: ['PUBLIC', 'UNLISTED'] },
+  copyrightReviewStatus: { not: 'BLOCKED' },
+  channel: { user: { status: { notIn: ['RESTRICTED', 'SUSPENDED'] } } },
 };
 
 test('public video lookup excludes private and non-ready videos', () => {

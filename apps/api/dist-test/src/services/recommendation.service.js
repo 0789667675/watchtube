@@ -15,17 +15,18 @@ exports.RECOMMENDATION_CONFIG = {
     watch: {
         completed: 2.2,
         engaged: 1.2,
-        brief: 0.2,
+        brief: 0.05,
     },
     like: 2.8,
     dislike: -3.2,
-    comment: 1.6,
+    comment: 0.8,
     validView: 0.45,
     categoryRelevance: 4,
     tagRelevance: 3,
     negativeInterestScale: 0.8,
     interestConfidenceSignals: 10,
     subscribedChannelBonus: 1.25,
+    unwatchedBonus: 0.5,
     recencyScaleDays: 14,
     recencyWeight: 1.1,
     popularityWeight: 0.15,
@@ -58,6 +59,7 @@ function buildInterestProfile(activity, now) {
     const positiveTags = new Map();
     const negativeTags = new Map();
     const subscriptionChannelIds = new Set(activity.subscriptionChannelIds ?? []);
+    const dislikedVideoIds = new Set();
     const addSignal = (signal, rawWeight, at) => {
         const weight = rawWeight * signalRecencyWeight(at, now);
         if (!weight)
@@ -75,15 +77,23 @@ function buildInterestProfile(activity, now) {
     for (const signal of activity.watchHistory ?? []) {
         const weight = signal.completed
             ? exports.RECOMMENDATION_CONFIG.watch.completed
-            : signal.lastPositionSeconds >= 30
+            : signal.lastPositionSeconds >= 45
                 ? exports.RECOMMENDATION_CONFIG.watch.engaged
                 : exports.RECOMMENDATION_CONFIG.watch.brief;
         addSignal(signal, weight, signal.updatedAt);
     }
     for (const signal of activity.likes ?? []) {
+        if (signal.isDislike) {
+            dislikedVideoIds.add(signal.videoId);
+        }
         addSignal(signal, signal.isDislike ? exports.RECOMMENDATION_CONFIG.dislike : exports.RECOMMENDATION_CONFIG.like, signal.createdAt);
     }
+    const meaningfulComments = new Set();
     for (const signal of activity.comments ?? []) {
+        if (signal.videoId && meaningfulComments.has(signal.videoId))
+            continue;
+        if (signal.videoId)
+            meaningfulComments.add(signal.videoId);
         addSignal(signal, exports.RECOMMENDATION_CONFIG.comment, signal.createdAt);
     }
     for (const signal of activity.validViews ?? []) {
@@ -102,6 +112,7 @@ function buildInterestProfile(activity, now) {
         positiveConfidence: Math.min(1, total(positiveCategories) / exports.RECOMMENDATION_CONFIG.interestConfidenceSignals),
         negativeConfidence: Math.min(1, total(negativeCategories) / exports.RECOMMENDATION_CONFIG.interestConfidenceSignals),
         subscriptionChannelIds,
+        dislikedVideoIds,
     };
 }
 function watchedMultiplier(history, now) {
@@ -193,22 +204,32 @@ function rankForYouVideos(candidates, activity = {}, now = new Date()) {
             ? Math.log1p(Math.max(0, candidate.viewsCount)) / Math.log1p(maxViews)
             : 0;
         const relevance = candidateRelevance(candidate, profile);
+        const isDisliked = profile.dislikedVideoIds.has(candidate.id);
+        const isWatched = watchedById.has(candidate.id);
         const subscriptionBonus = profile.subscriptionChannelIds.has(candidate.channelId)
             ? exports.RECOMMENDATION_CONFIG.subscribedChannelBonus
             : 0;
+        const unwatchedBonus = !isWatched && !isDisliked
+            ? exports.RECOMMENDATION_CONFIG.unwatchedBonus
+            : 0;
         const baseScore = relevance
             + subscriptionBonus
+            + unwatchedBonus
             + recency * exports.RECOMMENDATION_CONFIG.recencyWeight
             + popularity * exports.RECOMMENDATION_CONFIG.popularityWeight;
-        const repeatMultiplier = watchedMultiplier(watchedById.get(candidate.id), nowMs);
+        const repeatMultiplier = isDisliked
+            ? 0.05
+            : watchedMultiplier(watchedById.get(candidate.id), nowMs);
         return {
             candidate,
             relevance,
             recency,
             publishedAt: publishedAt.getTime(),
-            score: baseScore >= 0
-                ? baseScore * repeatMultiplier
-                : baseScore * (2 - repeatMultiplier),
+            score: isDisliked
+                ? -10.0 + (baseScore >= 0 ? baseScore * 0.05 : baseScore)
+                : baseScore >= 0
+                    ? baseScore * repeatMultiplier
+                    : baseScore * (2 - repeatMultiplier),
         };
     }).sort((left, right) => (right.score - left.score
         || right.relevance - left.relevance
@@ -261,6 +282,7 @@ function buildViewerActivityQueries(userId) {
             take: exports.RECOMMENDATION_CONFIG.activityLimit,
             orderBy: { createdAt: 'desc' },
             select: {
+                videoId: true,
                 createdAt: true,
                 video: { select: { category: true, tags: true, channelId: true } },
             },
@@ -310,6 +332,7 @@ const databaseRepository = {
             })),
             comments: comments.map((signal) => ({
                 ...signal.video,
+                videoId: signal.videoId,
                 createdAt: signal.createdAt,
             })),
             validViews: validViews.map((signal) => ({

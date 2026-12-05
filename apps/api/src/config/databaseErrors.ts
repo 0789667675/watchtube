@@ -71,6 +71,9 @@ export function sendDatabaseErrorResponse(
   error: unknown,
   unavailableMessage: string,
 ): void {
+  if (response.headersSent) {
+    return;
+  }
   const code = extractDatabaseErrorCode(error);
   if (isDatabaseUnavailable(error)) {
     console.error(`[API] Database request unavailable${code ? ` (${code})` : ''}.`);

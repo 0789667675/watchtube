@@ -21,6 +21,24 @@ interface StudioAnalyticsData {
   totalViews: number;
   totalWatchHours: number;
   recentPerformance: StudioPerformance[];
+  audienceRetention?: {
+    status: 'available' | 'insufficient';
+    medianCompletionRatio: number | null;
+    sampleSize: number;
+  };
+  returningViewers?: {
+    status: 'available';
+    uniqueReturning: number;
+  };
+  subscriberChanges?: {
+    status: 'unavailable';
+    gains: null;
+    losses: null;
+  };
+  trafficSources?: {
+    status: 'unavailable';
+    sources: [];
+  };
 }
 
 interface StudioAnalyticsPeriod {
@@ -107,7 +125,8 @@ export const studioRouter = createStudioRouter(authenticate, {
   },
   async getAnalytics(channelId, period) {
     const dateFilter = { gte: period.from, lt: period.toExclusive };
-    const views = await prisma.videoViewEvent.groupBy({
+    const [views, detailedViewEvents] = await Promise.all([
+      prisma.videoViewEvent.groupBy({
       by: ['videoId'],
       where: {
         video: { channelId },
@@ -116,11 +135,22 @@ export const studioRouter = createStudioRouter(authenticate, {
       },
       _count: { _all: true },
       _sum: { watchDurationSeconds: true },
-    });
+      }),
+      prisma.videoViewEvent.findMany({
+        where: {
+          video: { channelId },
+          isValidView: true,
+          createdAt: dateFilter,
+        },
+        select: { userId: true, videoId: true, watchDurationSeconds: true },
+        take: 50000,
+      }),
+    ]);
     const sortedViews = [...views].sort((a, b) => b._count._all - a._count._all).slice(0, 10);
     const videoIds = sortedViews.map((item) => item.videoId);
 
-    const [videos, likes, comments] = videoIds.length
+    const detailedVideoIds = [...new Set(detailedViewEvents.map((event) => event.videoId))];
+    const [videos, likes, comments, durations] = videoIds.length
       ? await Promise.all([
         prisma.video.findMany({
           where: { id: { in: videoIds }, channelId },
@@ -140,8 +170,24 @@ export const studioRouter = createStudioRouter(authenticate, {
           where: { videoId: { in: videoIds }, createdAt: dateFilter },
           _count: { _all: true },
         }),
+        detailedVideoIds.length
+          ? prisma.video.findMany({
+            where: { id: { in: detailedVideoIds }, channelId },
+            select: { id: true, duration: true },
+          })
+          : Promise.resolve([]),
       ])
-      : [[], [], []];
+      : [
+        [],
+        [],
+        [],
+        detailedVideoIds.length
+          ? await prisma.video.findMany({
+            where: { id: { in: detailedVideoIds }, channelId },
+            select: { id: true, duration: true },
+          })
+          : [],
+      ];
 
     const titleById = new Map(videos.map((video) => [video.id, video.title]));
     const likesById = new Map(likes.map((item) => [item.videoId, item._count._all]));
@@ -160,11 +206,49 @@ export const studioRouter = createStudioRouter(authenticate, {
         },
       }];
     });
+    const durationById = new Map(durations.map((video) => [video.id, video.duration]));
+    const completionRatios = detailedViewEvents.flatMap((event) => {
+      const duration = durationById.get(event.videoId);
+      if (!duration || duration <= 0 || event.watchDurationSeconds < 1) return [];
+      return [Math.min(1, Math.max(0, event.watchDurationSeconds / duration))];
+    }).sort((left, right) => left - right);
+    const medianCompletionRatio = completionRatios.length
+      ? completionRatios.length % 2
+        ? completionRatios[Math.floor(completionRatios.length / 2)]
+        : (
+          completionRatios[completionRatios.length / 2 - 1]
+          + completionRatios[completionRatios.length / 2]
+        ) / 2
+      : null;
+    const eventCountByUser = new Map<string, number>();
+    for (const event of detailedViewEvents) {
+      if (!event.userId) continue;
+      eventCountByUser.set(event.userId, (eventCountByUser.get(event.userId) ?? 0) + 1);
+    }
+    const uniqueReturning = [...eventCountByUser.values()].filter((count) => count >= 2).length;
 
     return {
       totalViews: views.reduce((total, item) => total + item._count._all, 0),
       totalWatchHours: views.reduce((total, item) => total + (item._sum.watchDurationSeconds ?? 0), 0) / 3600,
       recentPerformance,
+      audienceRetention: {
+        status: completionRatios.length >= 5 ? 'available' : 'insufficient',
+        medianCompletionRatio,
+        sampleSize: completionRatios.length,
+      },
+      returningViewers: {
+        status: 'available',
+        uniqueReturning,
+      },
+      subscriberChanges: {
+        status: 'unavailable',
+        gains: null,
+        losses: null,
+      },
+      trafficSources: {
+        status: 'unavailable',
+        sources: [],
+      },
     };
   },
 });

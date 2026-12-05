@@ -16,6 +16,7 @@ const monetization_route_1 = require("../src/routes/monetization.route");
 const wallet_route_1 = require("../src/routes/wallet.route");
 const advertising_1 = require("../src/services/advertising");
 const ledger_service_1 = require("../src/services/finance/ledger.service");
+const schemaCapabilities_1 = require("../src/services/finance/schemaCapabilities");
 const payments_1 = require("../src/services/payments");
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
 function findDatabaseEnvPath() {
@@ -225,15 +226,25 @@ const TEST_ADS_SECRET = 'wsc-ads-hmac-secret-separate-from-jwt-32chars';
                 status: 'OPEN',
             },
         });
-        await prisma.escrowHold.create({
-            data: {
-                id: escrowHoldId,
-                videoId: heldVideoId,
-                claimId: copyrightClaimId,
-                heldAmountCents: 0n,
-                status: 'HELD',
-            },
-        });
+        const caps = await (0, schemaCapabilities_1.getFinancialSchemaCapabilities)(prisma);
+        if (caps.hasEscrowCurrency) {
+            await prisma.escrowHold.create({
+                data: {
+                    id: escrowHoldId,
+                    videoId: heldVideoId,
+                    claimId: copyrightClaimId,
+                    heldAmountCents: 0n,
+                    status: 'HELD',
+                },
+                select: { id: true },
+            });
+        }
+        else {
+            await prisma.$executeRaw `
+        INSERT INTO "EscrowHold" ("id", "videoId", "claimId", "heldAmountCents", "status", "createdAt")
+        VALUES (${escrowHoldId}::uuid, ${heldVideoId}::uuid, ${copyrightClaimId}::uuid, 0::bigint, 'HELD'::"EscrowStatus", NOW())
+      `;
+        }
     });
     (0, node_test_1.after)(async () => {
         for (const s of activeServers.splice(0, activeServers.length)) {
@@ -995,6 +1006,7 @@ const TEST_ADS_SECRET = 'wsc-ads-hmac-secret-separate-from-jwt-32chars';
         const persistedLines = await prisma.adRevenueAttributionLine.findMany({
             where: { reconciliationId: batch1.reconciliationId },
             orderBy: { externalReportId: 'asc' },
+            select: schemaCapabilities_1.LEGACY_ATTRIBUTION_LINE_SELECT,
         });
         strict_1.default.equal(persistedLines.length, 3);
         const byReportId = new Map(persistedLines.map((l) => [l.externalReportId, l]));

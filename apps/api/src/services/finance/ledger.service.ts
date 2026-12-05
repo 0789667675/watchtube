@@ -1,7 +1,19 @@
 import crypto from 'node:crypto';
 import { db as defaultPrisma, TransactionType, WalletStatus } from '@watchtube/database';
+import {
+  assertMatchingCurrencies,
+  CurrencyMismatchError,
+  DEFAULT_CREATOR_CURRENCY,
+  DEFAULT_LEGACY_CURRENCY,
+  normalizeAndValidateCurrency,
+} from './currencies';
+import {
+  getFinancialSchemaCapabilities,
+  LEGACY_WALLET_TX_SELECT,
+} from './schemaCapabilities';
 
 export const LEDGER_CURRENCY = 'RWF' as const;
+export { DEFAULT_CREATOR_CURRENCY, DEFAULT_LEGACY_CURRENCY, CurrencyMismatchError };
 
 export class LedgerValidationError extends Error {
   readonly code: string;
@@ -25,13 +37,24 @@ export class LedgerIntegrityError extends Error {
 }
 
 export class InsufficientFundsError extends LedgerValidationError {
-  constructor(availableBalanceCents: bigint, requestedCents: bigint) {
+  readonly currency: string;
+  readonly availableBalanceCents: bigint;
+  readonly requestedCents: bigint;
+
+  constructor(
+    availableBalanceCents: bigint,
+    requestedCents: bigint,
+    currency: string = LEDGER_CURRENCY
+  ) {
     super(
-      `Insufficient available balance (${availableBalanceCents.toString()} ${LEDGER_CURRENCY}) for requested ${requestedCents.toString()} ${LEDGER_CURRENCY}.`,
+      `Insufficient available balance (${availableBalanceCents.toString()} ${currency}) for requested ${requestedCents.toString()} ${currency}.`,
       'INSUFFICIENT_FUNDS',
       409
     );
     this.name = 'InsufficientFundsError';
+    this.currency = currency;
+    this.availableBalanceCents = availableBalanceCents;
+    this.requestedCents = requestedCents;
   }
 }
 
@@ -51,6 +74,7 @@ export interface LedgerEntryRecord {
   referenceId: string;
   createdAt: Date;
   status: WalletStatus | 'PENDING' | 'AVAILABLE' | 'PAID' | 'FAILED';
+  currency?: string;
 }
 
 export interface AppendLedgerEntryInput {
@@ -60,11 +84,12 @@ export interface AppendLedgerEntryInput {
   referenceId: string;
   status: 'PENDING' | 'AVAILABLE' | 'PAID' | 'FAILED';
   createdAt?: Date;
+  currency?: string;
 }
 
 export interface DerivedChannelBalance {
   channelId: string;
-  currency: typeof LEDGER_CURRENCY;
+  currency: string;
   availableBalanceCents: bigint;
   pendingPayoutCents: bigint;
   heldEscrowCents: bigint;
@@ -89,6 +114,7 @@ export interface IWalletLedgerRepository {
   ): Promise<T>;
   listChannelEntries(channelId: string): Promise<LedgerEntryRecord[]>;
   findEntryByReferenceId(referenceId: string): Promise<LedgerEntryRecord | null>;
+  listAllEntries?(): Promise<LedgerEntryRecord[]>;
 }
 
 /**
@@ -195,20 +221,52 @@ function nextMonotonicTimestamp(entries: readonly LedgerEntryRecord[], offsetMs 
 /**
  * Derives authoritative wallet balances by folding all immutable ledger entries in
  * deterministic chronological order and verifying running balance invariants.
+ *
+ * Multi-Currency Isolation Guarantees:
+ * - Balances are calculated strictly per currency. Different currencies are NEVER added together.
+ * - When targetCurrency is provided, only entries in that currency are evaluated.
+ * - Historical entries without an explicit currency default to 'RWF', preserving 1-unit = 1-RWF semantics.
+ * - If targetCurrency is omitted and the channel has entries in only one currency, that currency is used.
+ * - If targetCurrency is omitted and entries have mixed currencies, it folds strictly for 'RWF' to preserve legacy behavior.
  */
 export function deriveChannelBalanceFromEntries(
   channelId: string,
-  rawEntries: readonly LedgerEntryRecord[]
+  rawEntries: readonly LedgerEntryRecord[],
+  targetCurrency?: string
 ): DerivedChannelBalance {
-  const entries = [...rawEntries].sort(compareEntriesChronological);
+  const normTarget = targetCurrency ? normalizeAndValidateCurrency(targetCurrency) : undefined;
+
+  let effectiveCurrency = normTarget;
+  if (!effectiveCurrency) {
+    if (rawEntries.length === 0) {
+      effectiveCurrency = DEFAULT_CREATOR_CURRENCY;
+    } else {
+      const distinctCurrencies = new Set(
+        rawEntries.map((e) => normalizeAndValidateCurrency(e.currency || DEFAULT_LEGACY_CURRENCY))
+      );
+      if (distinctCurrencies.size === 1) {
+        effectiveCurrency = Array.from(distinctCurrencies)[0];
+      } else {
+        effectiveCurrency = DEFAULT_LEGACY_CURRENCY;
+      }
+    }
+  }
+
+  const filteredEntries = rawEntries.filter((e) => {
+    const entryCurrency = normalizeAndValidateCurrency(e.currency || DEFAULT_LEGACY_CURRENCY);
+    return entryCurrency === effectiveCurrency;
+  });
+
+  const entries = [...filteredEntries].sort(compareEntriesChronological);
 
   let runningBalance = 0n;
   let integrityVerified = true;
   let integrityError: string | undefined;
 
   let totalEarnedCents = 0n;
-  let heldEscrowCents = 0n;
+  let legacyHeldEscrowCents = 0n;
 
+  const escrowHeldByClaim = new Map<string, bigint>();
   const payoutReserved = new Map<string, bigint>();
   const payoutSettled = new Set<string>();
   const payoutFailed = new Set<string>();
@@ -225,7 +283,13 @@ export function deriveChannelBalanceFromEntries(
     if (entry.transactionType === 'REVENUE_CREDIT' && entry.status !== 'FAILED') {
       totalEarnedCents += entry.amountCents;
     } else if (entry.transactionType === 'HOLD') {
-      heldEscrowCents += entry.amountCents < 0n ? -entry.amountCents : entry.amountCents;
+      const amount = entry.amountCents < 0n ? -entry.amountCents : entry.amountCents;
+      if (entry.referenceId.startsWith('escrow:hold:')) {
+        const claimId = entry.referenceId.slice('escrow:hold:'.length);
+        escrowHeldByClaim.set(claimId, amount);
+      } else {
+        legacyHeldEscrowCents += amount;
+      }
     } else if (entry.transactionType === 'PAYOUT') {
       if (entry.referenceId.startsWith('payout:init:')) {
         const payoutId = entry.referenceId.slice('payout:init:'.length);
@@ -247,12 +311,19 @@ export function deriveChannelBalanceFromEntries(
       if (entry.referenceId.startsWith('payout:reversal:')) {
         const payoutId = entry.referenceId.slice('payout:reversal:'.length);
         payoutReversed.add(payoutId);
-      } else if (
-        entry.referenceId.startsWith('escrow:release:')
-        || entry.referenceId.startsWith('escrow:forfeit:')
-      ) {
-        const settled = entry.amountCents < 0n ? -entry.amountCents : entry.amountCents;
-        heldEscrowCents = heldEscrowCents >= settled ? heldEscrowCents - settled : 0n;
+      } else if (entry.referenceId.startsWith('escrow:release:')) {
+        const claimId = entry.referenceId.slice('escrow:release:'.length);
+        if (escrowHeldByClaim.has(claimId)) {
+          escrowHeldByClaim.delete(claimId);
+        } else {
+          const settled = entry.amountCents < 0n ? -entry.amountCents : entry.amountCents;
+          legacyHeldEscrowCents = legacyHeldEscrowCents >= settled ? legacyHeldEscrowCents - settled : 0n;
+        }
+      } else if (entry.referenceId.startsWith('escrow:forfeit:')) {
+        const claimId = entry.referenceId.slice('escrow:forfeit:'.length);
+        if (escrowHeldByClaim.has(claimId)) {
+          escrowHeldByClaim.delete(claimId);
+        }
       } else if (
         entry.referenceId.startsWith('reversal:')
         || entry.referenceId.startsWith('refund:')
@@ -264,6 +335,11 @@ export function deriveChannelBalanceFromEntries(
         totalEarnedCents += entry.amountCents;
       }
     }
+  }
+
+  let heldEscrowCents = legacyHeldEscrowCents;
+  for (const amount of escrowHeldByClaim.values()) {
+    heldEscrowCents += amount;
   }
 
   let pendingPayoutCents = 0n;
@@ -282,7 +358,7 @@ export function deriveChannelBalanceFromEntries(
 
   return {
     channelId,
-    currency: LEDGER_CURRENCY,
+    currency: effectiveCurrency,
     availableBalanceCents: runningBalance,
     pendingPayoutCents,
     heldEscrowCents,
@@ -293,6 +369,30 @@ export function deriveChannelBalanceFromEntries(
     integrityVerified,
     ...(integrityError ? { integrityError } : {}),
   };
+}
+
+/**
+ * Derives isolated balances for every currency in which the channel has ledger transactions.
+ * Guarantees that currencies are never combined or cross-contaminated.
+ */
+export function deriveAllChannelBalancesFromEntries(
+  channelId: string,
+  rawEntries: readonly LedgerEntryRecord[]
+): Record<string, DerivedChannelBalance> {
+  const currenciesPresent = new Set<string>();
+  for (const entry of rawEntries) {
+    currenciesPresent.add(normalizeAndValidateCurrency(entry.currency || DEFAULT_LEGACY_CURRENCY));
+  }
+  if (currenciesPresent.size === 0) {
+    currenciesPresent.add(DEFAULT_CREATOR_CURRENCY);
+    currenciesPresent.add(DEFAULT_LEGACY_CURRENCY);
+  }
+
+  const result: Record<string, DerivedChannelBalance> = {};
+  for (const curr of currenciesPresent) {
+    result[curr] = deriveChannelBalanceFromEntries(channelId, rawEntries, curr);
+  }
+  return result;
 }
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -311,6 +411,8 @@ export class PrismaWalletLedgerRepository implements IWalletLedgerRepository {
     if (!UUID_REGEX.test(channelId)) {
       throw new LedgerValidationError('Invalid channel identifier format.', 'INVALID_CHANNEL_ID', 400);
     }
+    const caps = await getFinancialSchemaCapabilities(this.prismaClient);
+
     return this.prismaClient.$transaction(async (tx: any) => {
       if (typeof tx.$queryRaw === 'function') {
         const rows = await tx.$queryRaw`
@@ -328,28 +430,72 @@ export class PrismaWalletLedgerRepository implements IWalletLedgerRepository {
 
       const ctx: ChannelLedgerTransactionContext = {
         async listEntries() {
-          return tx.walletTransaction.findMany({
+          const rows = await tx.walletTransaction.findMany({
             where: { channelId },
             orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+            ...(caps.hasWalletCurrency ? {} : { select: LEGACY_WALLET_TX_SELECT }),
           });
+          return rows.map((r: any) => ({
+            ...r,
+            currency: r.currency || DEFAULT_LEGACY_CURRENCY,
+          }));
         },
         async findByReferenceId(referenceId: string) {
-          return tx.walletTransaction.findUnique({
+          const row = await tx.walletTransaction.findUnique({
             where: { referenceId },
+            ...(caps.hasWalletCurrency ? {} : { select: LEGACY_WALLET_TX_SELECT }),
           });
+          return row ? { ...row, currency: row.currency || DEFAULT_LEGACY_CURRENCY } : null;
         },
         async appendEntry(input) {
-          return tx.walletTransaction.create({
-            data: {
-              channelId: input.channelId,
-              transactionType: input.transactionType,
-              amountCents: input.amountCents,
-              balanceAfterCents: input.balanceAfterCents,
-              referenceId: input.referenceId,
-              status: input.status,
-              ...(input.createdAt ? { createdAt: input.createdAt } : {}),
-            },
+          if (!caps.hasWalletCurrency && typeof tx.$queryRaw === 'function') {
+            const newId = crypto.randomUUID();
+            const createdAt = input.createdAt ?? new Date();
+            try {
+              const rows: any[] = await tx.$queryRaw`
+                INSERT INTO "WalletTransaction"
+                  ("id", "channelId", "transactionType", "amountCents", "balanceAfterCents", "referenceId", "createdAt", "status")
+                VALUES
+                  (${newId}::uuid, ${input.channelId}::uuid, ${input.transactionType}::"TransactionType", ${input.amountCents}, ${input.balanceAfterCents}, ${input.referenceId}, ${createdAt}, ${input.status}::"WalletStatus")
+                RETURNING "id", "channelId", "transactionType", "amountCents", "balanceAfterCents", "referenceId", "createdAt", "status"
+              `;
+              const row = rows[0];
+              return {
+                ...row,
+                amountCents: BigInt(row.amountCents),
+                balanceAfterCents: BigInt(row.balanceAfterCents),
+                currency: input.currency || DEFAULT_LEGACY_CURRENCY,
+              };
+            } catch (err: any) {
+              if (err?.meta?.code === '23505' || /23505|unique constraint/i.test(String(err?.message))) {
+                const dupErr: any = new Error(err?.message || 'Unique constraint failed on referenceId');
+                dupErr.code = 'P2002';
+                throw dupErr;
+              }
+              throw err;
+            }
+          }
+
+          const data: any = {
+            channelId: input.channelId,
+            transactionType: input.transactionType,
+            amountCents: input.amountCents,
+            balanceAfterCents: input.balanceAfterCents,
+            referenceId: input.referenceId,
+            status: input.status,
+            ...(input.createdAt ? { createdAt: input.createdAt } : {}),
+          };
+          if (input.currency && caps.hasWalletCurrency) {
+            data.currency = input.currency;
+          }
+          const created = await tx.walletTransaction.create({
+            data,
+            ...(caps.hasWalletCurrency ? {} : { select: LEGACY_WALLET_TX_SELECT }),
           });
+          return {
+            ...created,
+            currency: created.currency || input.currency || DEFAULT_LEGACY_CURRENCY,
+          };
         },
       };
 
@@ -358,16 +504,37 @@ export class PrismaWalletLedgerRepository implements IWalletLedgerRepository {
   }
 
   async listChannelEntries(channelId: string): Promise<LedgerEntryRecord[]> {
-    return this.prismaClient.walletTransaction.findMany({
+    const caps = await getFinancialSchemaCapabilities(this.prismaClient);
+    const rows = await this.prismaClient.walletTransaction.findMany({
       where: { channelId },
       orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+      ...(caps.hasWalletCurrency ? {} : { select: LEGACY_WALLET_TX_SELECT }),
     });
+    return rows.map((r: any) => ({
+      ...r,
+      currency: r.currency || DEFAULT_LEGACY_CURRENCY,
+    }));
   }
 
   async findEntryByReferenceId(referenceId: string): Promise<LedgerEntryRecord | null> {
-    return this.prismaClient.walletTransaction.findUnique({
+    const caps = await getFinancialSchemaCapabilities(this.prismaClient);
+    const row = await this.prismaClient.walletTransaction.findUnique({
       where: { referenceId },
+      ...(caps.hasWalletCurrency ? {} : { select: LEGACY_WALLET_TX_SELECT }),
     });
+    return row ? { ...row, currency: row.currency || DEFAULT_LEGACY_CURRENCY } : null;
+  }
+
+  async listAllEntries(): Promise<LedgerEntryRecord[]> {
+    const caps = await getFinancialSchemaCapabilities(this.prismaClient);
+    const rows = await this.prismaClient.walletTransaction.findMany({
+      orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+      ...(caps.hasWalletCurrency ? {} : { select: LEGACY_WALLET_TX_SELECT }),
+    });
+    return rows.map((r: any) => ({
+      ...r,
+      currency: r.currency || DEFAULT_LEGACY_CURRENCY,
+    }));
   }
 }
 
@@ -452,6 +619,7 @@ export class InMemoryWalletLedgerRepository implements IWalletLedgerRepository {
             referenceId: input.referenceId,
             createdAt,
             status: input.status,
+            currency: input.currency || DEFAULT_LEGACY_CURRENCY,
           };
           stagedEntries.push(record);
           return { ...record };
@@ -478,6 +646,12 @@ export class InMemoryWalletLedgerRepository implements IWalletLedgerRepository {
     return found ? { ...found } : null;
   }
 
+  async listAllEntries(): Promise<LedgerEntryRecord[]> {
+    return this.entries
+      .sort(compareEntriesChronological)
+      .map((e) => ({ ...e }));
+  }
+
   getAllEntriesReadOnly(): readonly LedgerEntryRecord[] {
     return this.entries.map((e) => ({ ...e }));
   }
@@ -486,15 +660,24 @@ export class InMemoryWalletLedgerRepository implements IWalletLedgerRepository {
 export class WalletLedgerService {
   constructor(private readonly repo: IWalletLedgerRepository = new PrismaWalletLedgerRepository()) {}
 
-  async getChannelBalance(channelId: string): Promise<DerivedChannelBalance> {
+  async getChannelBalance(channelId: string, currency?: string): Promise<DerivedChannelBalance> {
     const entries = await this.repo.listChannelEntries(channelId);
-    return deriveChannelBalanceFromEntries(channelId, entries);
+    return deriveChannelBalanceFromEntries(channelId, entries, currency);
   }
 
-  async getChannelLedger(channelId: string, options: { page?: number; limit?: number } = {}) {
+  async getAllChannelBalances(channelId: string): Promise<Record<string, DerivedChannelBalance>> {
+    const entries = await this.repo.listChannelEntries(channelId);
+    return deriveAllChannelBalancesFromEntries(channelId, entries);
+  }
+
+  async getChannelLedger(channelId: string, options: { page?: number; limit?: number; currency?: string } = {}) {
     const page = Math.max(1, Math.trunc(options.page ?? 1));
     const limit = Math.min(100, Math.max(1, Math.trunc(options.limit ?? 20)));
-    const allEntries = await this.repo.listChannelEntries(channelId);
+    let allEntries = await this.repo.listChannelEntries(channelId);
+    if (options.currency) {
+      const normCurr = normalizeAndValidateCurrency(options.currency);
+      allEntries = allEntries.filter((e) => (e.currency || DEFAULT_LEGACY_CURRENCY) === normCurr);
+    }
     const descending = [...allEntries].sort(compareEntriesChronological).reverse();
     const skip = (page - 1) * limit;
     return {
@@ -509,13 +692,16 @@ export class WalletLedgerService {
   /**
    * Appends a verified REVENUE_CREDIT entry idempotently.
    * Duplicate referenceId returns the existing entry without double-crediting.
+   * Preserves designated currency and folds running balance strictly in that currency.
    */
   async creditRevenue(input: {
     channelId: string;
     amountCents: bigint;
     referenceId: string;
     status?: 'AVAILABLE' | 'PENDING';
+    currency?: string;
   }): Promise<{ entry: LedgerEntryRecord; duplicate: boolean }> {
+    const currency = normalizeAndValidateCurrency(input.currency || DEFAULT_LEGACY_CURRENCY);
     const amountCents = parsePositiveBigIntAmount(input.amountCents, 'amountCents');
     const referenceId = input.referenceId.trim();
     if (!referenceId) {
@@ -525,7 +711,12 @@ export class WalletLedgerService {
     return this.repo.withChannelLock(input.channelId, async (ctx) => {
       const existing = await ctx.findByReferenceId(referenceId);
       if (existing) {
-        if (existing.channelId !== input.channelId || existing.amountCents !== amountCents) {
+        const existingCurrency = normalizeAndValidateCurrency(existing.currency || DEFAULT_LEGACY_CURRENCY);
+        if (
+          existing.channelId !== input.channelId ||
+          existing.amountCents !== amountCents ||
+          existingCurrency !== currency
+        ) {
           throw new PayoutConflictError(
             `Reference "${referenceId}" already exists with different parameters.`,
             'IDEMPOTENCY_CONFLICT'
@@ -535,7 +726,7 @@ export class WalletLedgerService {
       }
 
       const entries = await ctx.listEntries();
-      const balance = deriveChannelBalanceFromEntries(input.channelId, entries);
+      const balance = deriveChannelBalanceFromEntries(input.channelId, entries, currency);
       if (!balance.integrityVerified) {
         throw new LedgerIntegrityError(balance.integrityError || 'Ledger integrity check failed.');
       }
@@ -549,6 +740,7 @@ export class WalletLedgerService {
         referenceId,
         status: input.status ?? 'AVAILABLE',
         createdAt: nextMonotonicTimestamp(entries),
+        currency,
       });
 
       return { entry, duplicate: false };
@@ -557,14 +749,17 @@ export class WalletLedgerService {
 
   /**
    * Atomically reserves funds for a creator payout (PAYOUT PENDING).
-   * Enforces available balance, positive integer precision, and optional configured threshold.
+   * Enforces available balance in the designated currency, positive integer precision,
+   * and optional configured threshold.
    */
   async reservePayout(input: {
     channelId: string;
     payoutId: string;
     amountCents: bigint;
     minimumThresholdCents?: bigint;
+    currency?: string;
   }): Promise<{ entry: LedgerEntryRecord; balanceAfterCents: bigint; duplicate: boolean }> {
+    const currency = normalizeAndValidateCurrency(input.currency || DEFAULT_LEGACY_CURRENCY);
     const amountCents = parsePositiveBigIntAmount(input.amountCents, 'amountCents');
     const payoutId = input.payoutId.trim();
     if (!payoutId) {
@@ -573,7 +768,7 @@ export class WalletLedgerService {
 
     if (input.minimumThresholdCents !== undefined && amountCents < input.minimumThresholdCents) {
       throw new LedgerValidationError(
-        `Requested payout (${amountCents.toString()} ${LEDGER_CURRENCY}) is below the configured minimum threshold (${input.minimumThresholdCents.toString()} ${LEDGER_CURRENCY}).`,
+        `Requested payout (${amountCents.toString()} ${currency}) is below the configured minimum threshold (${input.minimumThresholdCents.toString()} ${currency}).`,
         'BELOW_MINIMUM_THRESHOLD',
         400
       );
@@ -584,9 +779,10 @@ export class WalletLedgerService {
     return this.repo.withChannelLock(input.channelId, async (ctx) => {
       const existing = await ctx.findByReferenceId(referenceId);
       if (existing) {
-        if (existing.amountCents !== -amountCents) {
+        const existingCurrency = normalizeAndValidateCurrency(existing.currency || DEFAULT_LEGACY_CURRENCY);
+        if (existing.amountCents !== -amountCents || existingCurrency !== currency) {
           throw new PayoutConflictError(
-            `Payout "${payoutId}" already exists with a different amount.`,
+            `Payout "${payoutId}" already exists with different parameters.`,
             'IDEMPOTENCY_CONFLICT'
           );
         }
@@ -594,13 +790,13 @@ export class WalletLedgerService {
       }
 
       const entries = await ctx.listEntries();
-      const balance = deriveChannelBalanceFromEntries(input.channelId, entries);
+      const balance = deriveChannelBalanceFromEntries(input.channelId, entries, currency);
       if (!balance.integrityVerified) {
         throw new LedgerIntegrityError(balance.integrityError || 'Ledger integrity check failed.');
       }
 
       if (balance.availableBalanceCents < amountCents) {
-        throw new InsufficientFundsError(balance.availableBalanceCents, amountCents);
+        throw new InsufficientFundsError(balance.availableBalanceCents, amountCents, currency);
       }
 
       const nextBalance = balance.availableBalanceCents - amountCents;
@@ -612,6 +808,7 @@ export class WalletLedgerService {
         referenceId,
         status: 'PENDING',
         createdAt: nextMonotonicTimestamp(entries),
+        currency,
       });
 
       return { entry, balanceAfterCents: nextBalance, duplicate: false };
@@ -620,11 +817,12 @@ export class WalletLedgerService {
 
   /**
    * Finalizes a reserved payout upon VERIFIED provider completion.
-   * Appends an immutable PAID marker entry (0n delta) without mutating historical entries.
+   * Appends an immutable PAID marker entry (0n delta) preserving reservation currency.
    */
   async finalizePayoutSuccess(input: {
     channelId: string;
     payoutId: string;
+    currency?: string;
   }): Promise<{ entry: LedgerEntryRecord; alreadyFinalized: boolean }> {
     const payoutId = input.payoutId.trim();
     const initRef = `payout:init:${payoutId}`;
@@ -650,8 +848,13 @@ export class WalletLedgerService {
         throw new LedgerValidationError(`Payout reservation "${payoutId}" not found.`, 'PAYOUT_NOT_FOUND', 404);
       }
 
+      const entryCurrency = normalizeAndValidateCurrency(initEntry.currency || DEFAULT_LEGACY_CURRENCY);
+      if (input.currency) {
+        assertMatchingCurrencies(input.currency, entryCurrency, 'payout settlement');
+      }
+
       const entries = await ctx.listEntries();
-      const balance = deriveChannelBalanceFromEntries(input.channelId, entries);
+      const balance = deriveChannelBalanceFromEntries(input.channelId, entries, entryCurrency);
       if (!balance.integrityVerified) {
         throw new LedgerIntegrityError(balance.integrityError || 'Ledger integrity check failed.');
       }
@@ -664,6 +867,7 @@ export class WalletLedgerService {
         referenceId: settledRef,
         status: 'PAID',
         createdAt: nextMonotonicTimestamp(entries),
+        currency: entryCurrency,
       });
 
       return { entry, alreadyFinalized: false };
@@ -672,11 +876,12 @@ export class WalletLedgerService {
 
   /**
    * Records verified payout failure and appends an immutable reversing ADJUSTMENT entry
-   * restoring creator funds atomically. Idempotent on retry/duplicate webhooks.
+   * restoring creator funds atomically in the exact reservation currency. Idempotent on retry.
    */
   async failAndReversePayout(input: {
     channelId: string;
     payoutId: string;
+    currency?: string;
   }): Promise<{
     failedEntry: LedgerEntryRecord;
     reversalEntry: LedgerEntryRecord;
@@ -712,8 +917,13 @@ export class WalletLedgerService {
         throw new LedgerValidationError(`Payout reservation "${payoutId}" not found.`, 'PAYOUT_NOT_FOUND', 404);
       }
 
+      const entryCurrency = normalizeAndValidateCurrency(initEntry.currency || DEFAULT_LEGACY_CURRENCY);
+      if (input.currency) {
+        assertMatchingCurrencies(input.currency, entryCurrency, 'payout reversal');
+      }
+
       const entries = await ctx.listEntries();
-      const balance = deriveChannelBalanceFromEntries(input.channelId, entries);
+      const balance = deriveChannelBalanceFromEntries(input.channelId, entries, entryCurrency);
       if (!balance.integrityVerified) {
         throw new LedgerIntegrityError(balance.integrityError || 'Ledger integrity check failed.');
       }
@@ -728,6 +938,7 @@ export class WalletLedgerService {
         referenceId: failedRef,
         status: 'FAILED',
         createdAt: nextMonotonicTimestamp(entries, 0),
+        currency: entryCurrency,
       });
 
       const reversalEntry = existingReversal ?? await ctx.appendEntry({
@@ -738,6 +949,7 @@ export class WalletLedgerService {
         referenceId: reversalRef,
         status: 'AVAILABLE',
         createdAt: nextMonotonicTimestamp(entries, 1),
+        currency: entryCurrency,
       });
 
       return { failedEntry, reversalEntry, alreadyReversed: false };
@@ -745,7 +957,7 @@ export class WalletLedgerService {
   }
 
   /**
-   * Appends an explicit immutable reversal or refund adjustment entry.
+   * Appends an explicit immutable reversal or refund adjustment entry in the specified currency.
    */
   async recordAdjustmentOrReversal(input: {
     channelId: string;
@@ -753,7 +965,9 @@ export class WalletLedgerService {
     deltaCents: bigint;
     status?: 'AVAILABLE' | 'PENDING';
     allowNegativeBalance?: boolean;
+    currency?: string;
   }): Promise<{ entry: LedgerEntryRecord; duplicate: boolean }> {
+    const currency = normalizeAndValidateCurrency(input.currency || DEFAULT_LEGACY_CURRENCY);
     if (input.deltaCents === 0n) {
       throw new LedgerValidationError('Adjustment delta cannot be zero.', 'INVALID_AMOUNT', 400);
     }
@@ -765,9 +979,10 @@ export class WalletLedgerService {
     return this.repo.withChannelLock(input.channelId, async (ctx) => {
       const existing = await ctx.findByReferenceId(referenceId);
       if (existing) {
-        if (existing.amountCents !== input.deltaCents) {
+        const existingCurrency = normalizeAndValidateCurrency(existing.currency || DEFAULT_LEGACY_CURRENCY);
+        if (existing.amountCents !== input.deltaCents || existingCurrency !== currency) {
           throw new PayoutConflictError(
-            `Adjustment reference "${referenceId}" already exists with a different delta.`,
+            `Adjustment reference "${referenceId}" already exists with different parameters.`,
             'IDEMPOTENCY_CONFLICT'
           );
         }
@@ -775,14 +990,14 @@ export class WalletLedgerService {
       }
 
       const entries = await ctx.listEntries();
-      const balance = deriveChannelBalanceFromEntries(input.channelId, entries);
+      const balance = deriveChannelBalanceFromEntries(input.channelId, entries, currency);
       if (!balance.integrityVerified) {
         throw new LedgerIntegrityError(balance.integrityError || 'Ledger integrity check failed.');
       }
 
       const nextBalance = balance.availableBalanceCents + input.deltaCents;
       if (nextBalance < 0n && !input.allowNegativeBalance) {
-        throw new InsufficientFundsError(balance.availableBalanceCents, -input.deltaCents);
+        throw new InsufficientFundsError(balance.availableBalanceCents, -input.deltaCents, currency);
       }
 
       const entry = await ctx.appendEntry({
@@ -793,6 +1008,7 @@ export class WalletLedgerService {
         referenceId,
         status: input.status ?? 'AVAILABLE',
         createdAt: nextMonotonicTimestamp(entries),
+        currency,
       });
 
       return { entry, duplicate: false };
@@ -800,13 +1016,15 @@ export class WalletLedgerService {
   }
 
   /**
-   * Places an immutable escrow HOLD (negative debit from available balance) or releases it.
+   * Places an immutable escrow HOLD (negative debit from available balance) in the specified currency.
    */
   async placeEscrowHold(input: {
     channelId: string;
     claimId: string;
     amountCents: bigint;
+    currency?: string;
   }): Promise<{ entry: LedgerEntryRecord; duplicate: boolean }> {
+    const currency = normalizeAndValidateCurrency(input.currency || DEFAULT_LEGACY_CURRENCY);
     const amountCents = parsePositiveBigIntAmount(input.amountCents, 'amountCents');
     const referenceId = `escrow:hold:${input.claimId}`;
 
@@ -817,12 +1035,12 @@ export class WalletLedgerService {
       }
 
       const entries = await ctx.listEntries();
-      const balance = deriveChannelBalanceFromEntries(input.channelId, entries);
+      const balance = deriveChannelBalanceFromEntries(input.channelId, entries, currency);
       if (!balance.integrityVerified) {
         throw new LedgerIntegrityError(balance.integrityError || 'Ledger integrity check failed.');
       }
       if (balance.availableBalanceCents < amountCents) {
-        throw new InsufficientFundsError(balance.availableBalanceCents, amountCents);
+        throw new InsufficientFundsError(balance.availableBalanceCents, amountCents, currency);
       }
 
       const entry = await ctx.appendEntry({
@@ -833,6 +1051,145 @@ export class WalletLedgerService {
         referenceId,
         status: 'PENDING',
         createdAt: nextMonotonicTimestamp(entries),
+        currency,
+      });
+
+      return { entry, duplicate: false };
+    });
+  }
+
+  /**
+   * Releases an active escrow hold back to the creator's available balance.
+   * Enforces that the claim hold exists, has not been forfeited, and matches the originally held amount and currency.
+   * Appends an immutable ADJUSTMENT entry (+amountCents) referencing escrow:release:${claimId}.
+   */
+  async releaseEscrowHold(input: {
+    channelId: string;
+    claimId: string;
+    amountCents: bigint;
+    currency?: string;
+  }): Promise<{ entry: LedgerEntryRecord; duplicate: boolean }> {
+    const amountCents = parsePositiveBigIntAmount(input.amountCents, 'amountCents');
+    const holdRef = `escrow:hold:${input.claimId}`;
+    const releaseRef = `escrow:release:${input.claimId}`;
+    const forfeitRef = `escrow:forfeit:${input.claimId}`;
+
+    return this.repo.withChannelLock(input.channelId, async (ctx) => {
+      const existingRelease = await ctx.findByReferenceId(releaseRef);
+      if (existingRelease) {
+        return { entry: existingRelease, duplicate: true };
+      }
+
+      const existingForfeit = await ctx.findByReferenceId(forfeitRef);
+      if (existingForfeit) {
+        throw new PayoutConflictError(
+          `Cannot release escrow hold for claim "${input.claimId}" because it was already forfeited.`,
+          'ESCROW_ALREADY_FORFEITED'
+        );
+      }
+
+      const holdEntry = await ctx.findByReferenceId(holdRef);
+      if (!holdEntry) {
+        throw new LedgerValidationError(
+          `Escrow hold for claim "${input.claimId}" not found.`,
+          'ESCROW_HOLD_NOT_FOUND',
+          404
+        );
+      }
+
+      const holdCurrency = normalizeAndValidateCurrency(holdEntry.currency || DEFAULT_LEGACY_CURRENCY);
+      if (input.currency) {
+        assertMatchingCurrencies(input.currency, holdCurrency, 'escrow release');
+      }
+
+      const originalHeldAmount = holdEntry.amountCents < 0n ? -holdEntry.amountCents : holdEntry.amountCents;
+      if (amountCents !== originalHeldAmount) {
+        throw new LedgerValidationError(
+          `Release amount (${amountCents.toString()}) does not match original hold amount (${originalHeldAmount.toString()}).`,
+          'ESCROW_AMOUNT_MISMATCH',
+          400
+        );
+      }
+
+      const entries = await ctx.listEntries();
+      const balance = deriveChannelBalanceFromEntries(input.channelId, entries, holdCurrency);
+      if (!balance.integrityVerified) {
+        throw new LedgerIntegrityError(balance.integrityError || 'Ledger integrity check failed.');
+      }
+
+      const nextBalance = balance.availableBalanceCents + amountCents;
+      const entry = await ctx.appendEntry({
+        channelId: input.channelId,
+        transactionType: 'ADJUSTMENT',
+        amountCents,
+        balanceAfterCents: nextBalance,
+        referenceId: releaseRef,
+        status: 'AVAILABLE',
+        createdAt: nextMonotonicTimestamp(entries),
+        currency: holdCurrency,
+      });
+
+      return { entry, duplicate: false };
+    });
+  }
+
+  /**
+   * Forfeits an active escrow hold (e.g. transferred to copyright claimant or platform refund).
+   * Enforces that the claim hold exists, has not been released, and records a 0n delta entry
+   * referencing escrow:forfeit:${claimId} preserving hold currency.
+   */
+  async forfeitEscrowHold(input: {
+    channelId: string;
+    claimId: string;
+    currency?: string;
+  }): Promise<{ entry: LedgerEntryRecord; duplicate: boolean }> {
+    const holdRef = `escrow:hold:${input.claimId}`;
+    const releaseRef = `escrow:release:${input.claimId}`;
+    const forfeitRef = `escrow:forfeit:${input.claimId}`;
+
+    return this.repo.withChannelLock(input.channelId, async (ctx) => {
+      const existingForfeit = await ctx.findByReferenceId(forfeitRef);
+      if (existingForfeit) {
+        return { entry: existingForfeit, duplicate: true };
+      }
+
+      const existingRelease = await ctx.findByReferenceId(releaseRef);
+      if (existingRelease) {
+        throw new PayoutConflictError(
+          `Cannot forfeit escrow hold for claim "${input.claimId}" because it was already released.`,
+          'ESCROW_ALREADY_RELEASED'
+        );
+      }
+
+      const holdEntry = await ctx.findByReferenceId(holdRef);
+      if (!holdEntry) {
+        throw new LedgerValidationError(
+          `Escrow hold for claim "${input.claimId}" not found.`,
+          'ESCROW_HOLD_NOT_FOUND',
+          404
+        );
+      }
+
+      const holdCurrency = normalizeAndValidateCurrency(holdEntry.currency || DEFAULT_LEGACY_CURRENCY);
+      if (input.currency) {
+        assertMatchingCurrencies(input.currency, holdCurrency, 'escrow forfeiture');
+      }
+
+      const entries = await ctx.listEntries();
+      const balance = deriveChannelBalanceFromEntries(input.channelId, entries, holdCurrency);
+      if (!balance.integrityVerified) {
+        throw new LedgerIntegrityError(balance.integrityError || 'Ledger integrity check failed.');
+      }
+
+      const entry = await ctx.appendEntry({
+        channelId: input.channelId,
+        transactionType: 'ADJUSTMENT',
+        amountCents: 0n,
+        balanceAfterCents: balance.availableBalanceCents,
+        referenceId: forfeitRef,
+        status: 'AVAILABLE',
+        createdAt: nextMonotonicTimestamp(entries),
+        currency: holdCurrency,
       });
 
       return { entry, duplicate: false };

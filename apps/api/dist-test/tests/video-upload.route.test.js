@@ -73,6 +73,8 @@ async function createHarness() {
         ownsChannel: true,
         listFails: false,
         listDatabaseUnavailable: false,
+        listQueries: [],
+        listResults: [],
         storageFails: false,
         storageError: null,
         blockingClaim: false,
@@ -168,13 +170,15 @@ async function createHarness() {
                 video.thumbnailUrl = thumbnailUrl ?? video.thumbnailUrl;
                 return true;
             },
-            listVideos: async () => {
+            listVideos: async (query) => {
+                calls.listQueries.push(query);
                 if (calls.listDatabaseUnavailable) {
                     throw Object.assign(new Error('private connection details'), { code: 'P1001' });
                 }
                 if (calls.listFails)
                     throw new Error('database connection details');
-                return [];
+                const offset = (query.page - 1) * query.limit;
+                return calls.listResults.slice(offset, offset + query.limit + 1);
             },
         },
         storage: {
@@ -300,6 +304,50 @@ async function patch(baseUrl, path, body, userId = USER_ID) {
     });
     strict_1.default.equal(ownerResponse.status, 200);
     strict_1.default.equal((await ownerResponse.json()).videoId, VIDEO_ID);
+});
+(0, node_test_1.test)('owner reads include WatchPage channel and variant fields while withholding variants on blocked videos', async () => {
+    const harness = await createHarness();
+    harness.video.status = 'PUBLISHED';
+    harness.video.visibility = 'PUBLIC';
+    harness.video.viewsCount = 42;
+    harness.video.channel = {
+        id: CHANNEL_ID,
+        userId: USER_ID,
+        name: 'Creator Channel',
+        handle: '@creator',
+        avatarUrl: 'https://media.watchtube.test/avatar.png',
+        isVerified: true,
+        subscriberCount: 120,
+        isMonetized: false,
+    };
+    harness.video.variants = [
+        {
+            id: 'var-1',
+            videoId: VIDEO_ID,
+            resolution: '720p',
+            bitrate: 2500,
+            playlistUrl: 'https://media.watchtube.test/videos/v1/720p/index.m3u8',
+        },
+    ];
+    const path = `/api/v1/videos/${VIDEO_ID}`;
+    const ownerResponse = await fetch(`${harness.baseUrl}${path}`, {
+        headers: { authorization: `Bearer ${USER_ID}` },
+    });
+    strict_1.default.equal(ownerResponse.status, 200);
+    const ownerBody = await ownerResponse.json();
+    strict_1.default.equal(ownerBody.id, VIDEO_ID);
+    strict_1.default.equal(ownerBody.videoId, VIDEO_ID);
+    strict_1.default.equal(ownerBody.viewsCount, 42);
+    strict_1.default.equal(ownerBody.channel.id, CHANNEL_ID);
+    strict_1.default.equal(ownerBody.channel.handle, '@creator');
+    strict_1.default.equal(ownerBody.variants.length, 1);
+    harness.video.copyrightReviewStatus = 'BLOCKED';
+    const blockedResponse = await fetch(`${harness.baseUrl}${path}`, {
+        headers: { authorization: `Bearer ${USER_ID}` },
+    });
+    strict_1.default.equal(blockedResponse.status, 200);
+    const blockedBody = await blockedResponse.json();
+    strict_1.default.equal(blockedBody.variants, undefined);
 });
 (0, node_test_1.test)('draft creation rejects channels not owned by the authenticated user', async () => {
     const harness = await createHarness();
@@ -559,6 +607,51 @@ async function patch(baseUrl, path, body, userId = USER_ID) {
     }
     strict_1.default.equal(response.status, 500);
     strict_1.default.deepEqual(await response.json(), { error: 'Internal server error' });
+});
+(0, node_test_1.test)('video listing applies bounded stable pagination and validated server-side filters', async () => {
+    const harness = await createHarness();
+    const listedVideo = (id) => ({
+        id,
+        channelId: CHANNEL_ID,
+        isShort: false,
+        title: 'Music video',
+        status: 'DRAFT',
+        visibility: 'PRIVATE',
+        thumbnailUrl: null,
+        description: null,
+        tags: [],
+        category: 'OTHER',
+        language: 'en',
+        madeForKids: false,
+        copyrightDeclared: false,
+        copyrightReviewStatus: 'NOT_SCANNED',
+        viewsCount: 0,
+        createdAt: new Date('2026-01-01T00:00:00.000Z'),
+    });
+    harness.calls.listResults = [
+        listedVideo('55555555-5555-4555-8555-555555555555'),
+        listedVideo('66666666-6666-4666-8666-666666666666'),
+        listedVideo('77777777-7777-4777-8777-777777777777'),
+        listedVideo('88888888-8888-4888-8888-888888888888'),
+        listedVideo('99999999-9999-4999-8999-999999999999'),
+    ];
+    const response = await fetch(`${harness.baseUrl}/api/v1/videos/mine?page=2&limit=2&channelId=${CHANNEL_ID}&status=DRAFT&q=%20music%20`, { headers: { 'x-test-user': USER_ID } });
+    strict_1.default.equal(response.status, 200);
+    strict_1.default.deepEqual(harness.calls.listQueries, [{
+            userId: USER_ID,
+            page: 2,
+            limit: 2,
+            channelId: CHANNEL_ID,
+            status: 'DRAFT',
+            q: 'music',
+        }]);
+    const body = await response.json();
+    strict_1.default.deepEqual(body.videos.map(({ id }) => id), harness.calls.listResults.slice(2, 4).map(({ id }) => id));
+    strict_1.default.deepEqual(body.pagination, { page: 2, limit: 2, hasMore: true });
+    const invalid = await fetch(`${harness.baseUrl}/api/v1/videos/mine?page=0&limit=51&channelId=not-a-uuid&status=INVALID`, { headers: { 'x-test-user': USER_ID } });
+    strict_1.default.equal(invalid.status, 400);
+    strict_1.default.deepEqual(await invalid.json(), { error: 'Invalid video list query' });
+    strict_1.default.equal(harness.calls.listQueries.length, 1);
 });
 (0, node_test_1.test)('video listing reports database connectivity failures as 503 without leaking details', async () => {
     const harness = await createHarness();

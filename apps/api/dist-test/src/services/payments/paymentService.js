@@ -6,6 +6,8 @@ const mtnMoMoAdapter_1 = require("./mtnMoMoAdapter");
 const airtelMoneyAdapter_1 = require("./airtelMoneyAdapter");
 const audit_service_1 = require("../audit.service");
 const ledger_service_1 = require("../finance/ledger.service");
+const currencies_1 = require("../finance/currencies");
+const schemaCapabilities_1 = require("../finance/schemaCapabilities");
 const DEFAULT_PROVIDER_TIMEOUT_MS = 10_000;
 async function withTimeout(promise, timeoutMs, label) {
     return Promise.race([
@@ -21,6 +23,13 @@ async function withTimeout(promise, timeoutMs, label) {
         }),
     ]);
 }
+/**
+ * @deprecated Legacy RWF-only payment service preserved exclusively for backwards-compatible
+ * unit test isolation (`mobile-money-payments.test.ts`). Mutates `WalletTransaction.status`
+ * in-place, which is incompatible with proposed Section 8 PostgreSQL immutability triggers.
+ * Production routes (`createPayoutRouter`, `createPaymentsRouter`) exclusively use the
+ * strictly append-only `PaymentOrchestratorService` + `WalletLedgerService`.
+ */
 class PaymentService {
     providers = new Map();
     processedWebhooks = new Set();
@@ -45,6 +54,27 @@ class PaymentService {
      * bounded provider timeout, and idempotency.
      */
     async requestPayout(userId, input, dbClient = database_1.db) {
+        if (input.currency !== undefined) {
+            try {
+                const normalizedCurr = (0, currencies_1.normalizeAndValidateCurrency)(input.currency);
+                if (normalizedCurr !== ledger_service_1.LEDGER_CURRENCY) {
+                    return {
+                        success: false,
+                        error: 'CURRENCY_MISMATCH',
+                        failureReason: `Legacy Mobile Money service supports ${ledger_service_1.LEDGER_CURRENCY} only; got ${normalizedCurr}.`,
+                    };
+                }
+            }
+            catch (err) {
+                return {
+                    success: false,
+                    error: 'INVALID_CURRENCY',
+                    failureReason: err?.message || 'Invalid payout currency.',
+                };
+            }
+        }
+        const caps = await (0, schemaCapabilities_1.getFinancialSchemaCapabilities)(dbClient);
+        const txSelect = caps.hasWalletCurrency ? undefined : schemaCapabilities_1.LEGACY_WALLET_TX_SELECT;
         let amountCents;
         try {
             amountCents = (0, ledger_service_1.parsePositiveBigIntAmount)(input.amountCents, 'amountCents');
@@ -76,6 +106,7 @@ class PaymentService {
         // 2. Enforce idempotency before starting reservation transaction
         const existingTx = await dbClient.walletTransaction.findUnique({
             where: { referenceId: idempotencyKey },
+            ...(txSelect ? { select: txSelect } : {}),
         });
         if (existingTx) {
             if (existingTx.channelId !== channel.id || BigInt(existingTx.amountCents) !== amountCents) {
@@ -103,6 +134,7 @@ class PaymentService {
                 }
                 const existingInsideTx = await tx.walletTransaction.findUnique({
                     where: { referenceId: idempotencyKey },
+                    ...(txSelect ? { select: txSelect } : {}),
                 });
                 if (existingInsideTx) {
                     if (existingInsideTx.channelId !== channel.id || BigInt(existingInsideTx.amountCents) !== amountCents) {
@@ -113,6 +145,7 @@ class PaymentService {
                 const lastTx = await tx.walletTransaction.findFirst({
                     where: { channelId: channel.id },
                     orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+                    ...(txSelect ? { select: txSelect } : {}),
                 });
                 const currentBalance = lastTx ? BigInt(lastTx.balanceAfterCents) : BigInt(0);
                 if (currentBalance < amountCents) {
@@ -127,7 +160,9 @@ class PaymentService {
                         balanceAfterCents: newBalance,
                         referenceId: idempotencyKey,
                         status: 'PENDING',
+                        ...(caps.hasWalletCurrency ? { currency: ledger_service_1.LEDGER_CURRENCY } : {}),
                     },
+                    ...(txSelect ? { select: txSelect } : {}),
                 });
             });
         }
@@ -204,10 +239,12 @@ class PaymentService {
                 await tx.walletTransaction.update({
                     where: { id: createdTx.id },
                     data: { status: 'FAILED' },
+                    ...(txSelect ? { select: { id: true } } : {}),
                 });
                 const lastTx = await tx.walletTransaction.findFirst({
                     where: { channelId: channel.id },
                     orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+                    ...(txSelect ? { select: txSelect } : {}),
                 });
                 const currentBalance = lastTx ? BigInt(lastTx.balanceAfterCents) : BigInt(0);
                 await tx.walletTransaction.create({
@@ -218,7 +255,9 @@ class PaymentService {
                         balanceAfterCents: currentBalance + amountCents,
                         referenceId: `${idempotencyKey}-failed-refund`,
                         status: 'AVAILABLE',
+                        ...(caps.hasWalletCurrency ? { currency: ledger_service_1.LEDGER_CURRENCY } : {}),
                     },
+                    ...(txSelect ? { select: { id: true } } : {}),
                 });
             });
             await (0, audit_service_1.recordAuditEvent)({
@@ -283,6 +322,8 @@ class PaymentService {
             return { success: true, processed: false, reason: 'DUPLICATE_WEBHOOK_EVENT' };
         }
         // 4. Match transaction
+        const caps = await (0, schemaCapabilities_1.getFinancialSchemaCapabilities)(dbClient);
+        const txSelect = caps.hasWalletCurrency ? undefined : schemaCapabilities_1.LEGACY_WALLET_TX_SELECT;
         const tx = await dbClient.walletTransaction.findFirst({
             where: {
                 OR: [
@@ -290,6 +331,7 @@ class PaymentService {
                     { referenceId: event.providerReference },
                 ],
             },
+            ...(txSelect ? { select: txSelect } : {}),
         });
         if (!tx) {
             return { success: false, code: 404, error: 'TRANSACTION_NOT_FOUND' };
@@ -326,6 +368,7 @@ class PaymentService {
             await dbClient.walletTransaction.update({
                 where: { id: tx.id },
                 data: { status: 'PAID' },
+                ...(txSelect ? { select: { id: true } } : {}),
             });
             this.processedWebhooks.add(eventDedupeKey);
             if (auditActorId) {
@@ -352,16 +395,19 @@ class PaymentService {
                 }
                 const alreadyRefunded = await txRunner.walletTransaction.findUnique({
                     where: { referenceId: refundRef },
+                    ...(txSelect ? { select: { id: true } } : {}),
                 });
                 if (alreadyRefunded)
                     return;
                 await txRunner.walletTransaction.update({
                     where: { id: tx.id },
                     data: { status: 'FAILED' },
+                    ...(txSelect ? { select: { id: true } } : {}),
                 });
                 const lastTx = await txRunner.walletTransaction.findFirst({
                     where: { channelId: tx.channelId },
                     orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+                    ...(txSelect ? { select: txSelect } : {}),
                 });
                 const currentBalance = lastTx ? BigInt(lastTx.balanceAfterCents) : BigInt(0);
                 const restoreAmount = BigInt(tx.amountCents) < 0n ? -BigInt(tx.amountCents) : BigInt(tx.amountCents);
@@ -373,7 +419,9 @@ class PaymentService {
                         balanceAfterCents: currentBalance + restoreAmount,
                         referenceId: refundRef,
                         status: 'AVAILABLE',
+                        ...(caps.hasWalletCurrency ? { currency: ledger_service_1.LEDGER_CURRENCY } : {}),
                     },
+                    ...(txSelect ? { select: { id: true } } : {}),
                 });
             });
             this.processedWebhooks.add(eventDedupeKey);

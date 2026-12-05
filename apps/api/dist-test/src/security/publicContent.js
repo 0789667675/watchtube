@@ -30,6 +30,8 @@ function publicVideoAccessWhere() {
     return {
         status: { in: ['READY', 'PUBLISHED'] },
         visibility: { in: ['PUBLIC', 'UNLISTED'] },
+        copyrightReviewStatus: { not: 'BLOCKED' },
+        channel: { user: { status: { notIn: ['RESTRICTED', 'SUSPENDED'] } } },
     };
 }
 function publicVideoWhere(videoId) {

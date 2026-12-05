@@ -70,12 +70,13 @@ async function createHarness() {
             channels.push(channel);
             return settingsOf(channel);
         },
-        findPublicChannel: async (handle) => {
+        findPublicChannel: async (handle, page, limit) => {
             const channel = channels.find((item) => item.handle === handle);
             if (!channel)
                 return null;
             const { userId: _userId, ...publicChannel } = channel;
-            return publicChannel;
+            const offset = (page - 1) * limit;
+            return { ...publicChannel, videos: channel.videos.slice(offset, offset + limit + 1) };
         },
         findOwnedChannel: async (channelId, userId) => {
             calls.settingsReads.push({ channelId, userId });
@@ -119,6 +120,26 @@ async function request(baseUrl, path, method, body, userId = OWNER_ID) {
         server.close((error) => error ? reject(error) : resolve());
     })));
 });
+(0, node_test_1.test)('public channel videos use validated bounded pagination with a lookahead page', async () => {
+    const harness = await createHarness();
+    harness.channels[0].videos = Array.from({ length: 3 }, (_, index) => ({
+        id: `video-${index + 1}`,
+        title: `Channel video ${index + 1}`,
+        description: null,
+        thumbnailUrl: null,
+        duration: null,
+        viewsCount: 0,
+        createdAt: `2026-01-0${index + 1}T00:00:00.000Z`,
+        publishedAt: null,
+    }));
+    const secondPage = await request(harness.baseUrl, '/@first?page=2&limit=1', 'GET', undefined, '');
+    const payload = await secondPage.json();
+    strict_1.default.equal(secondPage.status, 200);
+    strict_1.default.deepEqual(payload.videos.map(({ id }) => id), ['video-2']);
+    strict_1.default.deepEqual(payload.pagination, { page: 2, limit: 1, hasMore: true });
+    const invalid = await request(harness.baseUrl, '/@first?page=0', 'GET', undefined, '');
+    strict_1.default.equal(invalid.status, 400);
+});
 (0, node_test_1.test)('only an authenticated channel owner can retrieve settings', async () => {
     const harness = await createHarness();
     const response = await request(harness.baseUrl, `/${CHANNEL_ID}/settings`, 'GET');
@@ -158,6 +179,11 @@ async function request(baseUrl, path, method, body, userId = OWNER_ID) {
     strict_1.default.equal(publicChannel.handle, updated.handle);
     strict_1.default.equal(publicChannel.description, updated.description);
     strict_1.default.equal(publicChannel.videos.length, 1);
+    strict_1.default.deepEqual(publicChannel.pagination, {
+        page: 1,
+        limit: 12,
+        hasMore: false,
+    });
 });
 (0, node_test_1.test)('unauthenticated and non-owner update attempts cannot change a channel', async () => {
     const harness = await createHarness();

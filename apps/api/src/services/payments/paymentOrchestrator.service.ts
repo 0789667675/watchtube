@@ -270,6 +270,7 @@ export class PaymentOrchestratorService {
         payoutId,
         amountCents,
         minimumThresholdCents: this.minimumPayoutThresholdCents,
+        currency: LEDGER_CURRENCY,
       });
 
       const now = new Date();
@@ -296,7 +297,7 @@ export class PaymentOrchestratorService {
       } catch (err) {
         if (err instanceof PaymentIdempotencyConflictError) {
           // Cross-process duplicate idempotency race: reverse tentative reservation safely.
-          await this.ledger.failAndReversePayout({ channelId, payoutId });
+          await this.ledger.failAndReversePayout({ channelId, payoutId, currency: LEDGER_CURRENCY });
           const winner = await this.store.findByIdempotencyKey('PAYOUT', channelId, idempotencyKey);
           if (winner) {
             if (
@@ -354,7 +355,7 @@ export class PaymentOrchestratorService {
 
         if (!providerResp.accepted || providerResp.status === 'FAILED') {
           // Synchronous provider rejection -> append immutable failure + reversal restoring funds
-          await this.ledger.failAndReversePayout({ channelId, payoutId });
+          await this.ledger.failAndReversePayout({ channelId, payoutId, currency: LEDGER_CURRENCY });
           record.status = 'FAILED';
           record.failureReason = providerResp.failureReason || 'Provider rejected payout request.';
           record.finalizedAt = new Date();
@@ -797,9 +798,9 @@ export class PaymentOrchestratorService {
       }
 
       if (original.channelId && original.kind === 'PAYMENT') {
-        const currentBalance = await this.ledger.getChannelBalance(original.channelId);
+        const currentBalance = await this.ledger.getChannelBalance(original.channelId, original.currency);
         if (currentBalance.availableBalanceCents < original.amountCents) {
-          throw new InsufficientFundsError(currentBalance.availableBalanceCents, original.amountCents);
+          throw new InsufficientFundsError(currentBalance.availableBalanceCents, original.amountCents, original.currency);
         }
       }
 
@@ -811,7 +812,7 @@ export class PaymentOrchestratorService {
           refundInternalReference: refundId,
           idempotencyKey,
           amountCents: original.amountCents,
-          currency: LEDGER_CURRENCY,
+          currency: original.currency,
           reason: input.reason,
         }),
         this.timeoutMs,
@@ -833,6 +834,7 @@ export class PaymentOrchestratorService {
           referenceId: `refund:${original.transactionId}`,
           deltaCents: -original.amountCents,
           status: 'AVAILABLE',
+          currency: original.currency,
         });
       } else if (original.channelId && original.kind === 'PAYOUT') {
         await this.ledger.recordAdjustmentOrReversal({
@@ -840,6 +842,7 @@ export class PaymentOrchestratorService {
           referenceId: `payout:reversal:${original.transactionId}`,
           deltaCents: original.amountCents,
           status: 'AVAILABLE',
+          currency: original.currency,
         });
       }
 
@@ -936,6 +939,7 @@ export class PaymentOrchestratorService {
             deltaCents: -record.amountCents,
             status: 'AVAILABLE',
             allowNegativeBalance: true,
+            currency: record.currency,
           });
         } else if (record.kind === 'PAYOUT' && record.channelId) {
           await this.ledger.recordAdjustmentOrReversal({
@@ -943,6 +947,7 @@ export class PaymentOrchestratorService {
             referenceId: `payout:reversal:${record.transactionId}`,
             deltaCents: record.amountCents,
             status: 'AVAILABLE',
+            currency: record.currency,
           });
         }
 
@@ -966,6 +971,7 @@ export class PaymentOrchestratorService {
             kind: record.kind,
             newStatus: targetStatus,
             amountCents: record.amountCents.toString(),
+            currency: record.currency,
             reason: record.failureReason,
           },
         });
@@ -988,6 +994,7 @@ export class PaymentOrchestratorService {
         await this.ledger.finalizePayoutSuccess({
           channelId: record.channelId,
           payoutId: record.transactionId,
+          currency: record.currency,
         });
         record.status = 'PAID';
         record.reconciliationRequired = false;
@@ -1002,7 +1009,7 @@ export class PaymentOrchestratorService {
           channelId: record.channelId,
           creatorUserId: record.userId,
           amountCents: record.amountCents,
-          currency: LEDGER_CURRENCY,
+          currency: record.currency || LEDGER_CURRENCY,
           provider: record.provider,
           providerReference: record.providerReference || '',
           recipientPhoneMasked: record.maskedPhone,
@@ -1021,6 +1028,7 @@ export class PaymentOrchestratorService {
             provider: record.provider,
             providerReference: record.providerReference,
             amountCents: record.amountCents.toString(),
+            currency: record.currency,
           },
         });
         return { record, alreadyTerminal: false };
@@ -1030,6 +1038,7 @@ export class PaymentOrchestratorService {
         await this.ledger.failAndReversePayout({
           channelId: record.channelId,
           payoutId: record.transactionId,
+          currency: record.currency,
         });
         record.status = targetStatus;
         record.reconciliationRequired = false;
@@ -1045,7 +1054,7 @@ export class PaymentOrchestratorService {
           channelId: record.channelId,
           creatorUserId: record.userId,
           amountCents: record.amountCents,
-          currency: LEDGER_CURRENCY,
+          currency: record.currency || LEDGER_CURRENCY,
           provider: record.provider,
           recipientPhoneMasked: record.maskedPhone,
           reason: record.failureReason,
@@ -1063,6 +1072,7 @@ export class PaymentOrchestratorService {
             channelId: record.channelId,
             provider: record.provider,
             amountCents: record.amountCents.toString(),
+            currency: record.currency,
             reason: record.failureReason,
           },
         });
@@ -1078,6 +1088,7 @@ export class PaymentOrchestratorService {
             amountCents: record.amountCents,
             referenceId: `payment:credit:${record.transactionId}`,
             status: 'AVAILABLE',
+            currency: record.currency,
           });
         }
         record.status = 'PAID';
@@ -1094,7 +1105,7 @@ export class PaymentOrchestratorService {
           creatorUserId: record.channelId ? undefined : record.userId,
           payerUserId: record.userId,
           amountCents: record.amountCents,
-          currency: LEDGER_CURRENCY,
+          currency: record.currency || LEDGER_CURRENCY,
           provider: record.provider,
           providerReference: record.providerReference || '',
           senderPhoneMasked: record.maskedPhone,

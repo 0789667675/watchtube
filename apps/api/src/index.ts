@@ -1,4 +1,5 @@
 import express, { Request, Response } from 'express';
+import type { Server } from 'node:http';
 import helmet from 'helmet';
 import cookieParser from 'cookie-parser';
 import { db as prisma } from '@watchtube/database';
@@ -22,7 +23,8 @@ import { walletRouter } from './routes/wallet.route';
 import { trustRouter } from './routes/trust.route';
 import { adminRouter } from './routes/admin.route';
 import { invitationPublicRouter } from './routes/invitation-public.route';
-import { createMonetizationRouter } from './routes/monetization.route';
+import { moderatorInvitationPublicRouter } from './routes/moderator-invitation-public.route';
+import { createMonetizationRouter, createRevenueReconciliationRouter } from './routes/monetization.route';
 import { createPaymentsRouter } from './routes/payments.route';
 import { createNotificationRouter } from './routes/notifications.route';
 import {
@@ -38,7 +40,7 @@ import { getEmailDispatcher } from './services/email';
 import { createChannelRouter } from './routes/channel.route';
 import { createChannelImageUploadRouter } from './routes/channel-image-upload.route';
 import { authenticate, AuthRequest } from './middleware/auth';
-import { requireAdmin } from './middleware/admin';
+import { requireAdmin, requireSuperAdmin } from './middleware/admin';
 import { requirePermission } from './middleware/rbac';
 import { getPlatformHealthOverview, getOperationalOverview } from './services/ceoDashboard.service';
 import { createVideoUploadRouter } from './routes/video-upload.route';
@@ -105,6 +107,8 @@ const verifyDatabaseRuntimeAccess = async (): Promise<void> => {
     prisma.user.findFirst({ select: { id: true } }),
     prisma.adminPosition.findFirst({ select: { positionNumber: true } }),
     prisma.adminInvitation.findFirst({ select: { id: true } }),
+    prisma.moderatorProfile.findFirst({ select: { id: true } }),
+    prisma.moderatorInvitation.findFirst({ select: { id: true } }),
   ]);
 };
 let redisFailureLogged = false;
@@ -183,9 +187,12 @@ const channelRouter = createChannelRouter({
         },
       });
     },
-    async findPublicChannel(handle) {
-      return prisma.channel.findUnique({
-        where: { handle },
+    async findPublicChannel(handle, page, limit) {
+      return prisma.channel.findFirst({
+        where: {
+          handle,
+          user: { status: { notIn: ['RESTRICTED', 'SUSPENDED'] } },
+        },
         select: {
           id: true,
           name: true,
@@ -199,9 +206,12 @@ const channelRouter = createChannelRouter({
             where: {
               status: { in: ['READY', 'PUBLISHED'] },
               visibility: 'PUBLIC',
+              copyrightReviewStatus: { not: 'BLOCKED' },
               isShort: false,
             },
-            orderBy: { createdAt: 'desc' },
+            skip: (page - 1) * limit,
+            take: limit + 1,
+            orderBy: [{ createdAt: 'desc' }, { id: 'asc' }],
             select: {
               id: true,
               title: true,
@@ -403,7 +413,30 @@ const videoUploadRouter = createVideoUploadRouter({
     async findVideo(videoId) {
       return prisma.video.findUnique({
         where: { id: videoId },
-        include: { channel: { select: { userId: true } } },
+        include: {
+          channel: {
+            select: {
+              id: true,
+              userId: true,
+              name: true,
+              handle: true,
+              avatarUrl: true,
+              isVerified: true,
+              subscriberCount: true,
+              isMonetized: true,
+            },
+          },
+          variants: {
+            orderBy: { bitrate: 'asc' },
+            select: {
+              id: true,
+              videoId: true,
+              resolution: true,
+              bitrate: true,
+              playlistUrl: true,
+            },
+          },
+        },
       });
     },
     async markProcessing(videoId) {
@@ -460,10 +493,17 @@ const videoUploadRouter = createVideoUploadRouter({
         return true;
       });
     },
-    async listVideos(userId) {
+    async listVideos({ userId, page, limit, channelId, status, q }) {
       return prisma.video.findMany({
-        where: { channel: { userId } },
-        orderBy: { createdAt: 'desc' },
+        where: {
+          channel: { userId },
+          ...(channelId ? { channelId } : {}),
+          ...(status ? { status } : {}),
+          ...(q ? { title: { contains: q, mode: 'insensitive' as const } } : {}),
+        },
+        skip: (page - 1) * limit,
+        take: limit + 1,
+        orderBy: [{ createdAt: 'desc' }, { id: 'asc' }],
         select: {
           id: true,
           channelId: true,
@@ -577,6 +617,7 @@ app.use('/api/v1/wallet', walletRouter);
 app.use('/api/v1/payments', runtimePaymentsRouter);
 app.use('/api/v1', trustRouter);
 app.use('/api/v1/admin/invitations', invitationPublicRouter);
+app.use('/api/v1/admin/moderator-invitations', moderatorInvitationPublicRouter);
 app.use('/api/v1/admin', adminRouter);
 app.get('/api/v1/platform/health', authenticate, requireAdmin, requirePermission('platform.view_health'), async (_req: AuthRequest, res: Response) => {
   try {
@@ -595,7 +636,10 @@ app.get('/api/v1/operational-overview', authenticate, requireAdmin, requirePermi
   }
 });
 app.use('/api/v1/monetization', runtimeMonetizationRouter);
-app.use('/api/v1/admin/monetization', runtimeMonetizationRouter);
+app.use(
+  '/api/v1/admin/monetization',
+  createRevenueReconciliationRouter(authenticate, requireSuperAdmin)
+);
 
 const notificationRepository = new PrismaNotificationRepository(prisma);
 const notificationService = new NotificationService(notificationRepository);
@@ -612,63 +656,6 @@ app.use('/api/v1/notifications', runtimeNotificationRouter);
 registerFinancialNotificationListener(
   new FinancialNotificationConsumer(notificationService, getEmailDispatcher())
 );
-
-const server = app.listen({
-  port,
-  ...(localOnly ? { host: '127.0.0.1' } : {}),
-}, () => {
-  console.log(`API server listening on port ${port}`);
-});
-let shuttingDown = false;
-
-const shutdown = async () => {
-  if (shuttingDown) return;
-  shuttingDown = true;
-  console.log('[API] Shutting down gracefully...');
-
-  await new Promise<void>((resolve) => {
-    if (!server.listening) {
-      resolve();
-      return;
-    }
-    server.close((error) => {
-      if (error) {
-        console.error('[API] Failed to close the HTTP server cleanly.');
-        process.exitCode = 1;
-      }
-      resolve();
-    });
-  });
-
-  try {
-    await videoQueue.close();
-  } catch {
-    console.error('[API] Failed to close the video queue cleanly.');
-    process.exitCode = 1;
-  }
-  connection.disconnect();
-
-  try {
-    await prisma.$disconnect();
-  } catch {
-    console.error('[API] Failed to disconnect from PostgreSQL cleanly.');
-    process.exitCode = 1;
-  }
-  console.log('[API] Shutdown complete.');
-};
-
-server.on('error', (error: NodeJS.ErrnoException) => {
-  if (error.code === 'EADDRINUSE') {
-    console.error(`[API] Port ${port} is already in use. Stop the conflicting process or choose another ${localOnly ? 'API_PORT' : 'PORT'}.`);
-  } else {
-    console.error(`[API] Failed to listen on port ${port} (${error.code || 'unknown error'}).`);
-  }
-  process.exitCode = 1;
-  void shutdown();
-});
-
-process.on('SIGINT', () => { void shutdown(); });
-process.on('SIGTERM', () => { void shutdown(); });
 
 // Public Video APIs
 apiRouter.get('/videos', createPublicVideosHandler((query) => prisma.video.findMany(query)));
@@ -739,3 +726,67 @@ apiRouter.get('/videos/:id', async (req: Request, res: Response) => {
     );
   }
 });
+
+let server: Server | null = null;
+let shuttingDown = false;
+
+const shutdown = async () => {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log('[API] Shutting down gracefully...');
+
+  await new Promise<void>((resolve) => {
+    if (!server || !server.listening) {
+      resolve();
+      return;
+    }
+    server.close((error) => {
+      if (error) {
+        console.error('[API] Failed to close the HTTP server cleanly.');
+        process.exitCode = 1;
+      }
+      resolve();
+    });
+  });
+
+  try {
+    await videoQueue.close();
+  } catch {
+    console.error('[API] Failed to close the video queue cleanly.');
+    process.exitCode = 1;
+  }
+  connection.disconnect();
+
+  try {
+    await prisma.$disconnect();
+  } catch {
+    console.error('[API] Failed to disconnect from PostgreSQL cleanly.');
+    process.exitCode = 1;
+  }
+  console.log('[API] Shutdown complete.');
+};
+
+if (!process.env.VERCEL) {
+  server = app.listen({
+    port,
+    ...(localOnly ? { host: '127.0.0.1' } : {}),
+  }, () => {
+    console.log(`API server listening on port ${port}`);
+  });
+
+  server.on('error', (error: NodeJS.ErrnoException) => {
+    if (error.code === 'EADDRINUSE') {
+      console.error(`[API] Port ${port} is already in use. Stop the conflicting process or choose another ${localOnly ? 'API_PORT' : 'PORT'}.`);
+    } else {
+      console.error(`[API] Failed to listen on port ${port} (${error.code || 'unknown error'}).`);
+    }
+    process.exitCode = 1;
+    void shutdown();
+  });
+}
+
+process.on('SIGINT', () => { void shutdown(); });
+process.on('SIGTERM', () => { void shutdown(); });
+
+export default app;
+export { app, server, shutdown };

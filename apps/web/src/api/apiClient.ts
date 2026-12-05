@@ -52,14 +52,29 @@ export function getApiErrorMessage(error: unknown, fallback: string): string {
     if (code === 'STORAGE_TEMPORARY') {
       return 'Cloud storage is temporarily unavailable. Retry in a moment.';
     }
+    const requestUrl = error.config?.url ?? '';
+    const isWatchTubeApiRequest = /(?:^|\/)api(?:\/|$)/.test(requestUrl);
+    const message = error.response?.data?.error;
+    if (isWatchTubeApiRequest) {
+      if (typeof message === 'string' && message.trim().length > 0) {
+        return sanitizeErrorMessage(message);
+      }
+      if (
+        error.response?.status === 502
+        || error.response?.status === 504
+        || error.code === 'ERR_NETWORK'
+      ) {
+        return 'The WatchTube API could not be reached. Check the API service connection, then retry.';
+      }
+      return fallback;
+    }
     if (error.response?.status === 403) {
       return 'Cloud storage rejected the upload. Check R2 credentials, bucket permissions, and CORS, then retry.';
     }
     if (error.response?.status === 429) {
       return 'Cloud storage is temporarily throttling uploads. Wait briefly, then retry.';
     }
-    const message = error.response?.data?.error;
-    if (typeof message === 'string') return message;
+    if (typeof message === 'string' && message.trim().length > 0) return sanitizeErrorMessage(message);
     if (
       error.response?.status === 502
       || error.response?.status === 504

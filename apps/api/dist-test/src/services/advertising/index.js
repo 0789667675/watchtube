@@ -20,3 +20,4 @@ __exportStar(require("./adapters"), exports);
 __exportStar(require("./adDecisionEngine"), exports);
 __exportStar(require("./eligibility"), exports);
 __exportStar(require("./revenueAttribution"), exports);
+__exportStar(require("./providerSettlement.service"), exports);

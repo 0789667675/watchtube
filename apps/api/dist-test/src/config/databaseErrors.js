@@ -73,6 +73,9 @@ function isDatabaseUnavailable(error) {
     return false;
 }
 function sendDatabaseErrorResponse(response, error, unavailableMessage) {
+    if (response.headersSent) {
+        return;
+    }
     const code = extractDatabaseErrorCode(error);
     if (isDatabaseUnavailable(error)) {
         console.error(`[API] Database request unavailable${code ? ` (${code})` : ''}.`);

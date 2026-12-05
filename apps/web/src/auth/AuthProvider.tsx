@@ -97,9 +97,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         ...current,
         user: {
           ...current.user,
-          channels: current.user.channels.some((item) => item.id === channel.id)
-            ? current.user.channels
-            : [...current.user.channels, channel],
+          channels: [channel],
         },
       }
       : current);

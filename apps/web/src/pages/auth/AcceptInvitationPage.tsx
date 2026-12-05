@@ -1,5 +1,5 @@
 import React, { useEffect, useState, type FormEvent } from 'react';
-import { useSearchParams, Link, useNavigate } from 'react-router-dom';
+import { useSearchParams, Link, useNavigate, useLocation } from 'react-router-dom';
 import { apiClient } from '../../api/apiClient';
 import { ApertureLogo } from '../../components/brand/ApertureLogo';
 import { ThemeToggle } from '../../components/theme/ThemeToggle';
@@ -8,14 +8,17 @@ import { ShieldCheck, AlertCircle, CheckCircle, Lock, Loader2 } from 'lucide-rea
 interface InvitationDetails {
   id: string;
   email: string;
-  positionNumber: number;
+  positionNumber?: number;
   assignment: string;
+  responsibilities?: string[];
   invitedByEmail: string;
   expiresAt: string;
 }
 
 export const AcceptInvitationPage: React.FC = () => {
   const [searchParams] = useSearchParams();
+  const { pathname } = useLocation();
+  const isModeratorInvitation = pathname.endsWith('/accept-moderator-invite');
   const token = searchParams.get('token') ?? '';
   const navigate = useNavigate();
 
@@ -42,7 +45,10 @@ export const AcceptInvitationPage: React.FC = () => {
       setIsLoading(true);
       setError('');
       try {
-        const res = await apiClient.get<InvitationDetails>(`/api/v1/admin/invitations/verify/${encodeURIComponent(token)}`);
+        const verificationPath = isModeratorInvitation
+          ? '/api/v1/admin/moderator-invitations/verify'
+          : '/api/v1/admin/invitations/verify';
+        const res = await apiClient.get<InvitationDetails>(`${verificationPath}/${encodeURIComponent(token)}`);
         if (isCurrent) {
           setInvitation(res.data);
         }
@@ -62,7 +68,7 @@ export const AcceptInvitationPage: React.FC = () => {
     return () => {
       isCurrent = false;
     };
-  }, [token]);
+  }, [isModeratorInvitation, token]);
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -80,10 +86,15 @@ export const AcceptInvitationPage: React.FC = () => {
 
     setIsSubmitting(true);
     try {
-      await apiClient.post('/api/v1/admin/invitations/accept', {
+      await apiClient.post(
+        isModeratorInvitation
+          ? '/api/v1/admin/moderator-invitations/accept'
+          : '/api/v1/admin/invitations/accept',
+        {
         token,
         password,
-      });
+        },
+      );
       setIsSuccess(true);
     } catch (err: any) {
       const message = err.response?.data?.error || 'Failed to accept invitation. Please retry or contact the founder.';
@@ -107,7 +118,9 @@ export const AcceptInvitationPage: React.FC = () => {
         {isLoading ? (
           <div className="text-center py-12 space-y-4">
             <Loader2 className="w-8 h-8 animate-spin mx-auto text-brand-dark" />
-            <p className="text-sm text-text-muted">Verifying your Admin invitation…</p>
+            <p className="text-sm text-text-muted">
+              {isModeratorInvitation ? 'Verifying your Moderator invitation…' : 'Verifying your Admin invitation…'}
+            </p>
           </div>
         ) : error ? (
           <div className="space-y-4">
@@ -129,7 +142,9 @@ export const AcceptInvitationPage: React.FC = () => {
             <CheckCircle className="w-12 h-12 text-green-500 mx-auto" />
             <h2 className="text-xl font-bold font-display">Account Established!</h2>
             <p className="text-sm text-text-muted">
-              You are now assigned to <strong>Admin Position {invitation?.positionNumber}</strong> for WatchTube.
+              {isModeratorInvitation
+                ? <>You are now an active WatchTube Moderator for <strong>{invitation?.assignment}</strong>.</>
+                : <>You are now assigned to <strong>Admin Position {invitation?.positionNumber}</strong> for WatchTube.</>}
             </p>
             <div className="pt-4">
               <button
@@ -147,9 +162,13 @@ export const AcceptInvitationPage: React.FC = () => {
               <div className="inline-flex items-center justify-center w-12 h-12 rounded-full bg-brand-dark/10 text-brand-dark mb-3">
                 <ShieldCheck className="w-6 h-6" />
               </div>
-              <h1 className="text-xl font-bold font-display">Admin Partner Invitation</h1>
+              <h1 className="text-xl font-bold font-display">
+                {isModeratorInvitation ? 'Moderator Invitation' : 'Admin Partner Invitation'}
+              </h1>
               <p className="text-xs text-text-muted mt-1">
-                Designated Position #{invitation?.positionNumber} · {invitation?.assignment}
+                {isModeratorInvitation
+                  ? invitation?.assignment
+                  : `Designated Position #${invitation?.positionNumber} · ${invitation?.assignment}`}
               </p>
             </div>
 
@@ -160,7 +179,9 @@ export const AcceptInvitationPage: React.FC = () => {
               </div>
               <div className="flex justify-between">
                 <span className="text-text-muted">Position:</span>
-                <span className="font-semibold">ADMIN {invitation?.positionNumber}</span>
+                <span className="font-semibold">
+                  {isModeratorInvitation ? 'MODERATOR' : `ADMIN ${invitation?.positionNumber}`}
+                </span>
               </div>
               <div className="flex justify-between">
                 <span className="text-text-muted">Assignment:</span>

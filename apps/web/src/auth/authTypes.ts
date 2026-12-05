@@ -18,6 +18,7 @@ export interface AuthUser {
   channels: AuthChannel[];
   positionNumber?: number | null;
   assignment?: string | null;
+  responsibilities?: string[];
   permissions?: string[];
 }
 

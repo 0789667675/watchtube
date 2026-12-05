@@ -3,13 +3,15 @@ import express, { Request, Response } from 'express';
 import { z } from 'zod';
 import { db as prisma } from '@watchtube/database';
 import { authenticate, AuthRequest } from '../middleware/auth';
-import { requireAdmin, requireSuperAdmin } from '../middleware/admin';
+import { requireAdmin, requireAdministrator, requireSuperAdmin } from '../middleware/admin';
 import { requirePermission } from '../middleware/rbac';
 import { recordAuditEvent } from '../services/audit.service';
 import { isPlaceholderAdUrl } from '../services/advertising';
 import { deletePublishedVideoAssets } from '../services/storage.service';
 import { emitPlatformEvent } from '../services/notifications';
 import { getEmailOutboxService } from '../services/email';
+import { EscrowLifecycleService } from '../services/finance';
+import { getFinancialSchemaCapabilities } from '../services/finance/schemaCapabilities';
 import { createWtppApplicationsRouter } from './wtpp-applications.route';
 import { createWtppReviewRouter } from './wtpp-review.route';
 import {
@@ -22,12 +24,15 @@ import { supportCasesRouter } from './support-cases.route';
 import { approvalRequestsRouter } from './approval-requests.route';
 import { ceoDashboardRouter } from './ceo-dashboard.route';
 import { adminUsersRouter } from './admin-users.route';
+import { moderatorManagementRouter } from './moderator-management.route';
+import { moderatorModerationRouter } from './moderator-moderation.route';
 
 const adminRouter = express.Router();
 
 adminRouter.use(authenticate, requireAdmin);
 
 adminRouter.use('/users', adminUsersRouter);
+adminRouter.use('/management/moderators', moderatorManagementRouter);
 adminRouter.use('/management', adminManagementRouter);
 adminRouter.use('/cases', supportCasesRouter);
 adminRouter.use('/approvals', approvalRequestsRouter);
@@ -110,7 +115,9 @@ adminRouter.use('/monetization', createShortsMonetizationAdminRouter(requireSupe
   },
 }));
 
-adminRouter.get('/reports', requirePermission('reports.view'), async (req: Request, res: Response) => {
+adminRouter.use('/moderation', moderatorModerationRouter);
+
+adminRouter.get('/reports', requireAdministrator, requirePermission('reports.view'), async (req: Request, res: Response) => {
   try {
     const page = parseInt(req.query.page as string) || 1;
     const limit = parseInt(req.query.limit as string) || 20;
@@ -137,7 +144,7 @@ const reportPatchSchema = z.object({
   strikeType: z.enum(['WARNING', 'VIDEO_REMOVAL', 'MONETIZATION_HOLD', 'SUSPENSION']).optional()
 });
 
-adminRouter.patch('/reports/:id', requirePermission('reports.resolve'), async (req: AuthRequest, res: Response) => {
+adminRouter.patch('/reports/:id', requireAdministrator, requirePermission('reports.resolve'), async (req: AuthRequest, res: Response) => {
   try {
     const reportId = req.params.id;
     const { status, strikeUserId, strikeReason, strikeType } = reportPatchSchema.parse(req.body);
@@ -328,21 +335,62 @@ adminRouter.get('/copyright/claims', requirePermission('content.review'), async 
 // Global copyright escrow balances are owner-only financial data
 adminRouter.get('/copyright/escrows', requirePermission('finance.view_company_revenue'), async (req: Request, res: Response) => {
   try {
-    const escrows = await prisma.escrowHold.findMany({
-      where: { status: 'HELD' },
-      orderBy: { createdAt: 'asc' },
-      select: {
-        id: true,
-        claimId: true,
-        heldAmountCents: true,
-        video: { select: { title: true } }
-      }
+    const includeAll = req.query.status === 'ALL';
+    const targetCurrency =
+      typeof req.query.currency === 'string' && req.query.currency.trim()
+        ? req.query.currency.trim().toUpperCase()
+        : undefined;
+    const escrowService = new EscrowLifecycleService(prisma);
+    const escrows = await escrowService.listHoldsWithHistory({
+      status: includeAll ? undefined : 'HELD',
+      currency: targetCurrency,
     });
 
-    res.status(200).json(escrows.map(escrow => ({
-      ...escrow,
-      heldAmountCents: escrow.heldAmountCents.toString()
+    res.status(200).json(escrows.map((escrow) => ({
+      id: escrow.id,
+      claimId: escrow.claimId,
+      videoId: escrow.videoId,
+      heldAmountCents: escrow.heldAmountCents.toString(),
+      currency: escrow.currency,
+      status: escrow.status,
+      createdAt: escrow.createdAt.toISOString(),
+      resolvedAt: escrow.resolvedAt?.toISOString() ?? null,
+      video: { title: escrow.videoTitle ?? '' },
+      events: escrow.events.map((ev) => ({
+        id: ev.id,
+        eventType: ev.eventType,
+        previousStatus: ev.previousStatus,
+        newStatus: ev.newStatus,
+        amountDeltaCents: ev.amountDeltaCents.toString(),
+        heldAfterCents: ev.heldAfterCents.toString(),
+        currency: ev.currency,
+        actorRole: ev.actorRole,
+        reason: ev.reason,
+        createdAt: ev.createdAt.toISOString(),
+      })),
     })));
+  } catch (error) {
+    res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
+adminRouter.get('/copyright/escrows/:escrowHoldId/history', requirePermission('finance.view_company_revenue'), async (req: Request, res: Response) => {
+  try {
+    const escrowHoldId = (req.params.escrowHoldId || '').trim();
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(escrowHoldId)) {
+      return res.status(400).json({ error: 'Invalid escrowHoldId parameter.' });
+    }
+    const escrowService = new EscrowLifecycleService(prisma);
+    const events = await escrowService.getHoldHistory(escrowHoldId);
+    res.status(200).json({
+      escrowHoldId,
+      events: events.map((ev) => ({
+        ...ev,
+        amountDeltaCents: ev.amountDeltaCents.toString(),
+        heldAfterCents: ev.heldAfterCents.toString(),
+        createdAt: ev.createdAt.toISOString(),
+      })),
+    });
   } catch (error) {
     res.status(500).json({ error: 'Internal server error' });
   }

@@ -1,25 +1,17 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import Hls from 'hls.js';
-import { Play, Pause, Volume2, VolumeX, Maximize, Settings, SignalLow, LoaderCircle } from 'lucide-react';
+import { Play, Pause, Volume2, VolumeX, Maximize, Settings, SignalLow, LoaderCircle, ExternalLink } from 'lucide-react';
 import { apiClient } from '../../api/apiClient';
+import { parseVastXml, isValidSafeUrl } from './vastParser';
+import { AdTelemetryTracker } from './adTelemetry';
+import type { ActiveAdState, AdDecisionResponse } from './adTypes';
 
-interface VideoPlayerProps {
+export interface VideoPlayerProps {
   src: string; // The master.m3u8 URL
   initialPosition?: number;
   onProgress?: (currentTime: number, duration: number, completed: boolean) => void;
   videoId?: string;
   viewerSessionId?: string;
-}
-
-interface AdState {
-  isServing: boolean;
-  adMediaUrl?: string;
-  adDurationSeconds: number;
-  remainingSeconds: number;
-  canSkip: boolean;
-  adToken?: string;
-  sessionId?: string;
-  provider?: string;
 }
 
 export const VideoPlayer: React.FC<VideoPlayerProps> = ({
@@ -30,8 +22,11 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   viewerSessionId,
 }) => {
   const videoRef = useRef<HTMLVideoElement>(null);
+  const adVideoRef = useRef<HTMLVideoElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const hlsRef = useRef<Hls | null>(null);
+  const adTrackerRef = useRef<AdTelemetryTracker | null>(null);
+  const adRequestedVideoIdRef = useRef<string | null>(null);
 
   const [isPlaying, setIsPlaying] = useState(false);
   const [isMuted, setIsMuted] = useState(false);
@@ -49,116 +44,293 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const [playbackError, setPlaybackError] = useState<string | null>(null);
   const [playbackAttempt, setPlaybackAttempt] = useState(0);
   const [seekableKey, setSeekableKey] = useState<string | null>(null);
-  const [adState, setAdState] = useState<AdState | null>(null);
+  const [adState, setAdState] = useState<ActiveAdState | null>(null);
   const playbackKey = `${src}:${playbackAttempt}`;
+  const isLowBandwidthRef = useRef(isLowBandwidth);
+  const appliedInitialPositionKeyRef = useRef<string | null>(null);
 
-  const finishAd = () => {
-    if (adState?.adToken) {
+  useEffect(() => {
+    isLowBandwidthRef.current = isLowBandwidth;
+  }, [isLowBandwidth]);
+
+  const startPrimaryVideo = useCallback(() => {
+    setAdState(null);
+    const video = videoRef.current;
+    if (video) {
+      void video.play().catch(() => {
+        // Autoplay may be restricted without user gesture
+      });
+    }
+  }, []);
+
+  const dispatchAdCompletion = useCallback((activeAd: ActiveAdState) => {
+    if (!activeAd.isServing) return;
+    if (activeAd.adToken) {
+      void adTrackerRef.current?.recordCompleted(activeAd.adDurationSeconds);
       void apiClient.post('/api/v1/monetization/event', {
         eventType: 'COMPLETE',
-        adToken: adState.adToken,
-        sessionId: adState.sessionId,
+        adToken: activeAd.adToken,
+        token: activeAd.adToken,
+        sessionId: activeAd.sessionId,
       }).catch(() => undefined);
     }
-    setAdState(null);
+    startPrimaryVideo();
+  }, [startPrimaryVideo]);
+
+  const finishAd = () => {
+    if (adState) {
+      dispatchAdCompletion(adState);
+    }
   };
 
   const skipAd = () => {
+    const current = adVideoRef.current?.currentTime || 0;
     if (adState?.adToken) {
+      void adTrackerRef.current?.recordSkipped(current);
       void apiClient.post('/api/v1/monetization/event', {
         eventType: 'SKIP',
         adToken: adState.adToken,
+        token: adState.adToken,
         sessionId: adState.sessionId,
       }).catch(() => undefined);
     }
-    setAdState(null);
+    startPrimaryVideo();
   };
 
   const failOpenAd = () => {
+    const current = adVideoRef.current?.currentTime || 0;
     if (adState?.adToken) {
+      void adTrackerRef.current?.recordError('MEDIA_PLAYBACK_ERROR', current);
       void apiClient.post('/api/v1/monetization/event', {
         eventType: 'ERROR',
         adToken: adState.adToken,
+        token: adState.adToken,
         sessionId: adState.sessionId,
       }).catch(() => undefined);
     }
-    setAdState(null);
+    startPrimaryVideo();
   };
 
   useEffect(() => {
     if (!videoId) return;
+    if (adRequestedVideoIdRef.current === videoId) return;
+    adRequestedVideoIdRef.current = videoId;
+    setAdState(null);
+    adTrackerRef.current = null;
+
     let didCancel = false;
+    const abortController = new AbortController();
+
     const timeout = setTimeout(() => {
-      if (!didCancel) setAdState(null);
+      if (!didCancel) {
+        setAdState(null);
+        startPrimaryVideo();
+      }
     }, 2000);
 
-    apiClient.post<{
-      decision: string;
-      adMediaUrl?: string;
-      adDurationSeconds?: number;
-      skipOffsetSeconds?: number;
-      adToken?: string;
-      sessionId?: string;
-      provider?: string;
-    }>('/api/v1/monetization/decision', {
+    apiClient.post<AdDecisionResponse>('/api/v1/monetization/decision', {
       placement: 'PRE_ROLL',
       videoId,
       viewerSessionId,
+    }, {
+      signal: abortController.signal,
     })
-      .then(({ data }) => {
+      .then(async ({ data }) => {
         clearTimeout(timeout);
         if (didCancel) return;
-        if (data.decision === 'SERVE' && data.adMediaUrl) {
-          const durationSec = data.adDurationSeconds || 15;
-          setAdState({
-            isServing: true,
-            adMediaUrl: data.adMediaUrl,
-            adDurationSeconds: durationSec,
-            remainingSeconds: durationSec,
-            canSkip: (data.skipOffsetSeconds || 5) <= 0,
-            adToken: data.adToken,
-            sessionId: data.sessionId,
-            provider: data.provider,
+
+        if (data && data.decision === 'SERVE') {
+          const rawToken = data.trackingToken || data.adToken;
+          const adSessionId = data.sessionId || viewerSessionId;
+          const tracker = new AdTelemetryTracker({
+            token: rawToken || '',
+            decisionId: data.decisionId,
+            sessionId: adSessionId,
+            videoId,
           });
-          void apiClient.post('/api/v1/monetization/event', {
-            eventType: 'IMPRESSION',
-            adToken: data.adToken,
-            sessionId: data.sessionId,
-          }).catch(() => undefined);
-        } else {
+          adTrackerRef.current = tracker;
+
+          // 1. VAST tag format
+          if (data.format === 'VAST_URL' && data.payload?.vastTagUrl) {
+            const vastTagUrl = data.payload.vastTagUrl;
+            if (!isValidSafeUrl(vastTagUrl)) {
+              void tracker.recordError('INVALID_VAST_TAG_URL');
+              setAdState(null);
+              startPrimaryVideo();
+              return;
+            }
+
+            try {
+              const vastRes = await fetch(vastTagUrl, { signal: abortController.signal });
+              if (!vastRes.ok) throw new Error(`VAST HTTP ${vastRes.status}`);
+              const xmlText = await vastRes.text();
+              if (didCancel) return;
+
+              const parsed = parseVastXml(xmlText);
+              if (!parsed || !isValidSafeUrl(parsed.mediaUrl)) {
+                void tracker.recordError('VAST_PARSING_FAILED');
+                setAdState(null);
+                startPrimaryVideo();
+                return;
+              }
+
+              void tracker.recordLoaded();
+              const durationSec = parsed.durationSeconds || 15;
+              const skipOffset = parsed.skipOffsetSeconds ?? (data.skipOffsetSeconds || 5);
+
+              setAdState({
+                isServing: true,
+                adMediaUrl: parsed.mediaUrl,
+                adDurationSeconds: durationSec,
+                remainingSeconds: durationSec,
+                canSkip: skipOffset <= 0,
+                skipOffsetSeconds: skipOffset,
+                adToken: rawToken,
+                sessionId: adSessionId,
+                decisionId: data.decisionId,
+                provider: data.provider,
+                title: parsed.title,
+                description: parsed.description,
+                targetUrl: parsed.clickThroughUrl,
+                ctaText: parsed.ctaText,
+                companion: parsed.companion,
+              });
+
+              void apiClient.post('/api/v1/monetization/event', {
+                eventType: 'IMPRESSION',
+                adToken: rawToken,
+                token: rawToken,
+                sessionId: adSessionId,
+              }).catch(() => undefined);
+            } catch {
+              if (!didCancel) {
+                void tracker.recordError('VAST_FETCH_FAILED');
+                setAdState(null);
+                startPrimaryVideo();
+              }
+            }
+            return;
+          }
+
+          // 2. Direct video format or legacy adMediaUrl
+          const rawMediaUrl = data.payload?.videoUrl || data.adMediaUrl;
+          if (rawMediaUrl && isValidSafeUrl(rawMediaUrl)) {
+            void tracker.recordLoaded();
+            const durationSec = data.payload?.durationSeconds || data.adDurationSeconds || 15;
+            const skipOffset = data.payload?.skipOffsetSeconds ?? (data.skipOffsetSeconds || 5);
+            const targetUrl = isValidSafeUrl(data.payload?.targetUrl) ? data.payload!.targetUrl : undefined;
+
+            setAdState({
+              isServing: true,
+              adMediaUrl: rawMediaUrl,
+              adDurationSeconds: durationSec,
+              remainingSeconds: durationSec,
+              canSkip: skipOffset <= 0,
+              skipOffsetSeconds: skipOffset,
+              adToken: rawToken,
+              sessionId: adSessionId,
+              decisionId: data.decisionId,
+              provider: data.provider,
+              title: data.payload?.title,
+              description: data.payload?.description,
+              targetUrl,
+              ctaText: data.payload?.ctaText || (targetUrl ? 'Learn More' : undefined),
+              companion: data.payload?.imageUrl && isValidSafeUrl(data.payload.imageUrl)
+                ? {
+                    imageUrl: data.payload.imageUrl,
+                    targetUrl,
+                    altText: data.payload.title || 'Sponsored advertisement',
+                  }
+                : undefined,
+            });
+
+            void apiClient.post('/api/v1/monetization/event', {
+              eventType: 'IMPRESSION',
+              adToken: rawToken,
+              token: rawToken,
+              sessionId: adSessionId,
+            }).catch(() => undefined);
+            return;
+          }
+
+          // If SERVE but no valid media URL
+          void tracker.recordError('NO_VALID_MEDIA_URL');
           setAdState(null);
+          startPrimaryVideo();
+        } else {
+          // NO_FILL or error
+          setAdState(null);
+          startPrimaryVideo();
         }
       })
       .catch(() => {
         clearTimeout(timeout);
-        if (!didCancel) setAdState(null);
+        if (!didCancel) {
+          setAdState(null);
+          startPrimaryVideo();
+        }
       });
 
     return () => {
       didCancel = true;
       clearTimeout(timeout);
+      abortController.abort();
     };
-  }, [videoId, viewerSessionId]);
+  }, [videoId, viewerSessionId, startPrimaryVideo]);
+
+  const handleAdPlaying = () => {
+    const current = adVideoRef.current?.currentTime || 0;
+    void adTrackerRef.current?.recordImpression(current);
+  };
+
+  const handleAdTimeUpdate = () => {
+    const adVideo = adVideoRef.current;
+    if (!adVideo || !adState?.isServing) return;
+    const current = adVideo.currentTime;
+    const duration = adVideo.duration || adState.adDurationSeconds;
+    const remaining = Math.max(0, Math.ceil(duration - current));
+    const canSkipNow = current >= adState.skipOffsetSeconds || remaining <= 0;
+
+    setAdState((currentAd) => {
+      if (!currentAd || !currentAd.isServing) return null;
+      if (currentAd.remainingSeconds === remaining && currentAd.canSkip === canSkipNow) return currentAd;
+      return {
+        ...currentAd,
+        remainingSeconds: remaining,
+        canSkip: canSkipNow,
+      };
+    });
+
+    void adTrackerRef.current?.updateQuartiles(current, duration);
+  };
+
+  const isAdServing = Boolean(adState?.isServing);
+  const completedAdSnapshot = adState?.isServing && adState.remainingSeconds <= 0 ? adState : null;
 
   useEffect(() => {
-    if (!adState?.isServing) return;
+    if (!completedAdSnapshot) return;
+    const endTimer = setTimeout(() => {
+      dispatchAdCompletion(completedAdSnapshot);
+    }, 0);
+    return () => clearTimeout(endTimer);
+  }, [completedAdSnapshot, dispatchAdCompletion]);
+
+  useEffect(() => {
+    if (!isAdServing) return;
     const interval = setInterval(() => {
       setAdState((current) => {
         if (!current || !current.isServing) return null;
-        const nextRemaining = current.remainingSeconds - 1;
-        if (nextRemaining <= 0) {
-          finishAd();
-          return null;
-        }
+        if (current.remainingSeconds <= 0) return current;
+        const nextRemaining = Math.max(0, current.remainingSeconds - 1);
         return {
           ...current,
           remainingSeconds: nextRemaining,
-          canSkip: current.canSkip || nextRemaining <= Math.max(0, current.adDurationSeconds - 5),
+          canSkip: current.canSkip || nextRemaining <= Math.max(0, current.adDurationSeconds - current.skipOffsetSeconds),
         };
       });
     }, 1000);
     return () => clearInterval(interval);
-  }, [adState?.isServing]);
+  }, [isAdServing]);
 
   const formatTime = (time: number) => {
     if (!Number.isFinite(time)) return '00:00';
@@ -179,12 +351,17 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     setProgress(0);
     setCurrentTime('00:00');
     setDuration('00:00');
+    setLevels([]);
+    setCurrentRes(-1);
+    setSeekableKey(null);
 
     if (Hls.isSupported()) {
       const hls = new Hls({
-        capLevelToPlayerSize: !isLowBandwidth,
+        capLevelToPlayerSize: !isLowBandwidthRef.current,
       });
       hlsRef.current = hls;
+      let recoveredNetwork = false;
+      let recoveredMedia = false;
 
       hls.loadSource(src);
       hls.attachMedia(video);
@@ -193,7 +370,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         const availableLevels = data.levels.map((l, index) => ({ height: l.height, index })).sort((a,b) => b.height - a.height);
         setLevels(availableLevels);
 
-        if (isLowBandwidth) {
+        if (isLowBandwidthRef.current) {
             const idx360p = hls.levels.findIndex(l => l.height === 360);
             hls.currentLevel = idx360p !== -1 ? idx360p : 0;
             setCurrentRes(idx360p !== -1 ? idx360p : 0);
@@ -203,10 +380,27 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         }
       });
       hls.on(Hls.Events.ERROR, (_event, data) => {
-        if (data.fatal) {
-          setPlaybackError('This video could not be played. Try again later.');
-          setIsBuffering(false);
+        if (!data.fatal) return;
+        if (data.type === Hls.ErrorTypes.NETWORK_ERROR && !recoveredNetwork) {
+          recoveredNetwork = true;
+          if (
+            data.details === Hls.ErrorDetails.MANIFEST_LOAD_ERROR ||
+            data.details === Hls.ErrorDetails.MANIFEST_LOAD_TIMEOUT ||
+            data.details === Hls.ErrorDetails.MANIFEST_PARSING_ERROR
+          ) {
+            hls.loadSource(src);
+          } else {
+            hls.startLoad();
+          }
+          return;
         }
+        if (data.type === Hls.ErrorTypes.MEDIA_ERROR && !recoveredMedia) {
+          recoveredMedia = true;
+          hls.recoverMediaError();
+          return;
+        }
+        setPlaybackError('This video could not be played. Try again later.');
+        setIsBuffering(false);
       });
     } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
       video.src = src;
@@ -219,7 +413,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       hlsRef.current?.destroy();
       hlsRef.current = null;
     };
-  }, [src, isLowBandwidth, playbackAttempt]);
+  }, [src, playbackAttempt]);
 
   useEffect(() => {
     const video = videoRef.current;
@@ -314,7 +508,12 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     if (videoRef.current) {
       const video = videoRef.current;
       setDuration(formatTime(video.duration));
-      if (initialPosition > 0 && initialPosition < video.duration) {
+      if (
+        initialPosition > 0 &&
+        initialPosition < video.duration &&
+        appliedInitialPositionKeyRef.current !== playbackKey
+      ) {
+        appliedInitialPositionKeyRef.current = playbackKey;
         video.currentTime = initialPosition;
         setProgress((initialPosition / video.duration) * 100);
         setCurrentTime(formatTime(initialPosition));
@@ -322,6 +521,17 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       setSeekableKey(playbackKey);
     }
   };
+
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video || initialPosition <= 0) return;
+    if (appliedInitialPositionKeyRef.current === playbackKey) return;
+    if (!Number.isFinite(video.duration) || video.duration <= 0 || initialPosition >= video.duration) return;
+    if (video.currentTime > 1) return;
+    appliedInitialPositionKeyRef.current = playbackKey;
+    video.currentTime = initialPosition;
+    onProgress?.(initialPosition, video.duration, false);
+  }, [initialPosition, playbackKey, onProgress]);
 
   const handleSeek = (e: React.ChangeEvent<HTMLInputElement>) => {
     if (videoRef.current && Number.isFinite(videoRef.current.duration) && videoRef.current.duration > 0) {
@@ -397,17 +607,32 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           setPlaybackError('This video could not be played. Try again later.');
           setIsBuffering(false);
         }}
-        onEnded={() => setIsPlaying(false)}
+        onEnded={() => {
+          setIsPlaying(false);
+          const video = videoRef.current;
+          if (video && Number.isFinite(video.duration) && video.duration > 0) {
+            setProgress(100);
+            setCurrentTime(formatTime(video.duration));
+            onProgress?.(video.duration, video.duration, true);
+          }
+        }}
         muted={isMuted}
       />
       {adState?.isServing && (
-        <div className="absolute inset-0 z-30 flex flex-col justify-between bg-black text-white">
+        <div
+          role="region"
+          aria-label="Advertisement playback"
+          className="absolute inset-0 z-30 flex flex-col justify-between bg-black text-white"
+        >
           {adState.adMediaUrl ? (
             <video
+              ref={adVideoRef}
               src={adState.adMediaUrl}
               autoPlay
               playsInline
               className="h-full w-full object-contain"
+              onPlaying={handleAdPlaying}
+              onTimeUpdate={handleAdTimeUpdate}
               onEnded={finishAd}
               onError={failOpenAd}
             />
@@ -416,19 +641,74 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
               Advertisement ({adState.remainingSeconds}s)
             </div>
           )}
-          <div className="absolute bottom-4 right-4 flex items-center gap-3">
-            <span className="rounded bg-black/80 px-2.5 py-1 text-xs font-semibold text-white">
+
+          {/* Top Bar: Ad Indicator & Title */}
+          <div className="pointer-events-none absolute left-4 top-4 z-40 flex items-center gap-2">
+            <span className="rounded bg-black/80 px-2.5 py-1 text-xs font-semibold text-white backdrop-blur">
               Ad · {adState.remainingSeconds}s
             </span>
-            {adState.canSkip && (
-              <button
-                type="button"
-                onClick={skipAd}
-                className="rounded-control bg-white/20 px-4 py-1.5 text-xs font-bold text-white backdrop-blur hover:bg-white/30"
-              >
-                Skip Ad
-              </button>
+            {adState.title && (
+              <span className="hidden rounded bg-black/60 px-2.5 py-1 text-xs text-white/90 backdrop-blur sm:inline">
+                {adState.title}
+              </span>
             )}
+          </div>
+
+          {/* Bottom Bar: Companion Banner, CTA & Skip Button */}
+          <div className="absolute bottom-4 left-4 right-4 z-40 flex items-end justify-between gap-3">
+            {adState.targetUrl ? (
+              <a
+                href={adState.targetUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                onClick={(e) => e.stopPropagation()}
+                className="group flex max-w-sm items-center gap-3 rounded-control border border-white/20 bg-black/80 p-2 text-left backdrop-blur transition hover:bg-black/95 focus-visible:outline focus-visible:outline-2 focus-visible:outline-focus"
+                aria-label={adState.ctaText || 'Visit advertiser'}
+              >
+                {adState.companion?.imageUrl && (
+                  <img
+                    src={adState.companion.imageUrl}
+                    alt={adState.companion.altText || 'Advertisement banner'}
+                    className="h-10 w-10 shrink-0 rounded object-cover"
+                  />
+                )}
+                <div className="min-w-0 flex-1">
+                  {adState.title && (
+                    <p className="truncate text-xs font-bold text-white group-hover:underline">
+                      {adState.title}
+                    </p>
+                  )}
+                  <p className="truncate text-[11px] text-white/70">
+                    {adState.description || 'Sponsored'}
+                  </p>
+                </div>
+                <span className="flex shrink-0 items-center gap-1 rounded bg-brand-light px-2 py-1 text-xs font-bold text-white shadow">
+                  {adState.ctaText || 'Learn More'}
+                  <ExternalLink className="h-3 w-3" />
+                </span>
+              </a>
+            ) : (
+              <div />
+            )}
+
+            {/* Skip Button / Countdown */}
+            <div className="flex shrink-0 items-center gap-2">
+              {!adState.canSkip && (
+                <span className="rounded bg-black/80 px-3 py-1.5 text-xs font-medium text-white/80 backdrop-blur">
+                  Skip in {Math.max(1, adState.remainingSeconds - Math.max(0, adState.adDurationSeconds - adState.skipOffsetSeconds))}s
+                </span>
+              )}
+              {adState.canSkip && (
+                <button
+                  type="button"
+                  onClick={skipAd}
+                  className="rounded-control bg-white/20 px-4 py-1.5 text-xs font-bold text-white backdrop-blur transition hover:bg-white/30 focus-visible:outline focus-visible:outline-2 focus-visible:outline-focus"
+                  aria-label="Skip advertisement"
+                >
+                  Skip Ad
+                </button>
+              )}
+            </div>
           </div>
         </div>
       )}

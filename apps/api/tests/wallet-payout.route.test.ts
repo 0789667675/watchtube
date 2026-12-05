@@ -48,6 +48,6 @@ test('payout requests are authenticated and unavailable without writing a payout
   });
   assert.equal(response.status, 501);
   assert.deepEqual(await response.json(), {
-    error: 'Payouts are unavailable until a verified payment-provider integration is configured.',
+    error: 'Withdrawals are not available yet.',
   });
 });

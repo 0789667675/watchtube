@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import type { FormEvent } from 'react';
 import axios from 'axios';
 import { Link, useOutletContext } from 'react-router-dom';
 import { UploadModal } from '../../components/studio/UploadModal';
@@ -20,9 +21,10 @@ interface OwnedVideo {
 }
 
 interface VideoListResult {
-  key: number;
+  key: string;
   status: 'loading' | 'ready' | 'error';
   videos: OwnedVideo[];
+  pagination: { page: number; limit: number; hasMore: boolean };
   error: string;
   unauthorized: boolean;
 }
@@ -30,11 +32,16 @@ interface VideoListResult {
 export function ContentPage() {
   const { profile, addChannel } = useOutletContext<StudioOutletContext>();
   const [selectedChannelId, setSelectedChannelId] = useState(profile.channels[0]?.id ?? '');
+  const [selectedStatus, setSelectedStatus] = useState('');
+  const [searchDraft, setSearchDraft] = useState('');
+  const [search, setSearch] = useState('');
+  const [page, setPage] = useState(1);
   const [refreshKey, setRefreshKey] = useState(0);
   const [videoListResult, setVideoListResult] = useState<VideoListResult>({
-    key: 0,
+    key: '',
     status: 'loading',
     videos: [],
+    pagination: { page: 1, limit: 20, hasMore: false },
     error: '',
     unauthorized: false,
   });
@@ -43,41 +50,62 @@ export function ContentPage() {
   const [videoToEdit, setVideoToEdit] = useState<string | null>(null);
   const [isOnboardingOpen, setIsOnboardingOpen] = useState(profile.channels.length === 0);
 
+  const requestKey = JSON.stringify([refreshKey, page, selectedChannelId, selectedStatus, search]);
   useEffect(() => {
     const controller = new AbortController();
-    apiClient.get<OwnedVideo[]>('/api/v1/videos/mine', { signal: controller.signal })
+    const params = new URLSearchParams({ page: String(page), limit: '20' });
+    if (selectedChannelId) params.set('channelId', selectedChannelId);
+    if (selectedStatus) params.set('status', selectedStatus);
+    if (search) params.set('q', search);
+    apiClient.get<{
+      videos: OwnedVideo[];
+      pagination: VideoListResult['pagination'];
+    }>(`/api/v1/videos/mine?${params.toString()}`, { signal: controller.signal })
       .then(({ data }) => setVideoListResult({
-        key: refreshKey,
+        key: requestKey,
         status: 'ready',
-        videos: data,
+        videos: data.videos,
+        pagination: data.pagination,
         error: '',
         unauthorized: false,
       }))
       .catch((requestError: unknown) => {
         if (controller.signal.aborted) return;
         setVideoListResult({
-          key: refreshKey,
+          key: requestKey,
           status: 'error',
           videos: [],
+          pagination: { page, limit: 20, hasMore: false },
           error: getApiErrorMessage(requestError, 'Your videos could not be loaded.'),
           unauthorized: axios.isAxiosError(requestError) && requestError.response?.status === 401,
         });
       });
     return () => controller.abort();
-  }, [refreshKey]);
+  }, [refreshKey, page, selectedChannelId, selectedStatus, search, requestKey]);
 
-  const isLoadingVideos = videoListResult.key !== refreshKey || videoListResult.status === 'loading';
-  const videos = videoListResult.key === refreshKey ? videoListResult.videos : [];
-  const contentError = videoListResult.key === refreshKey ? videoListResult.error : '';
-  const isUnauthorized = videoListResult.key === refreshKey && videoListResult.unauthorized;
+  const isLoadingVideos = videoListResult.key !== requestKey || videoListResult.status === 'loading';
+  const videos = videoListResult.key === requestKey ? videoListResult.videos : [];
+  const contentError = videoListResult.key === requestKey ? videoListResult.error : '';
+  const isUnauthorized = videoListResult.key === requestKey && videoListResult.unauthorized;
+  const pagination = videoListResult.key === requestKey
+    ? videoListResult.pagination
+    : { page, limit: 20, hasMore: false };
   const refreshVideos = () => setRefreshKey((current) => current + 1);
-  const channelVideos = selectedChannelId
-    ? videos.filter((video) => video.channelId === selectedChannelId)
-    : videos;
+  const applySearch = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    setPage(1);
+    setSearch(searchDraft.trim());
+  };
+  const hasFilters = Boolean(
+    search
+    || selectedStatus
+    || false,
+  );
 
   const onChannelCreated = (channel: StudioChannel) => {
     addChannel(channel);
     setSelectedChannelId(channel.id);
+    setPage(1);
   };
 
   return (
@@ -85,30 +113,9 @@ export function ContentPage() {
       <header className="flex flex-wrap items-end justify-between gap-4">
         <div>
           <h1 className="text-2xl font-bold tracking-tight">Channel content</h1>
-          <p className="mt-1 text-sm text-text-muted">Manage uploads across your channels.</p>
+          <p className="mt-1 text-sm text-text-muted">Manage uploads on your channel.</p>
         </div>
         <div className="flex flex-wrap items-center gap-3">
-          {profile.channels.length > 1 && (
-            <label className="flex items-center gap-2 text-sm font-medium">
-              Upload to
-              <select
-                value={selectedChannelId}
-                onChange={(event) => setSelectedChannelId(event.target.value)}
-                className="max-w-52 rounded-control border border-border bg-surface-light px-3 py-2 dark:bg-surface-dark"
-              >
-                {profile.channels.map((channel) => (
-                  <option key={channel.id} value={channel.id}>{channel.name}</option>
-                ))}
-              </select>
-            </label>
-          )}
-          <button
-            type="button"
-            onClick={() => setIsOnboardingOpen(true)}
-            className="rounded-control border border-border px-4 py-2 text-sm font-semibold transition hover:bg-surface-hover"
-          >
-            Add channel
-          </button>
           <button
             type="button"
             onClick={() => { setVideoToEdit(null); setUploadIsShort(false); setIsUploadOpen(true); }}
@@ -145,31 +152,78 @@ export function ContentPage() {
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-divider px-4 py-4 sm:px-5">
           <h2 className="font-semibold">Videos</h2>
           {!isLoadingVideos && !contentError && (
-            <span className="text-sm text-text-muted">{channelVideos.length} {channelVideos.length === 1 ? 'video' : 'videos'}</span>
+            <span className="text-sm text-text-muted">{videos.length} {videos.length === 1 ? 'video' : 'videos'} on this page</span>
+          )}
+        </div>
+        <div className="flex flex-wrap items-end gap-3 border-b border-divider px-4 py-4 sm:px-5">
+          <form onSubmit={applySearch} className="flex min-w-0 flex-1 flex-wrap items-end gap-2">
+            <label htmlFor="studio-video-search" className="sr-only">Search video titles</label>
+            <input
+              id="studio-video-search"
+              type="search"
+              value={searchDraft}
+              onChange={(event) => setSearchDraft(event.target.value)}
+              maxLength={100}
+              placeholder="Search video titles"
+              className="min-w-48 flex-1 rounded-control border border-border bg-surface-light px-3 py-2 text-sm dark:bg-surface-dark"
+            />
+            <button type="submit" className="rounded-control border border-border px-3 py-2 text-sm font-medium hover:bg-surface-hover">
+              Search
+            </button>
+          </form>
+          <label className="flex items-center gap-2 text-sm font-medium">
+            Status
+            <select
+              value={selectedStatus}
+              onChange={(event) => { setSelectedStatus(event.target.value); setPage(1); }}
+              className="rounded-control border border-border bg-surface-light px-3 py-2 dark:bg-surface-dark"
+            >
+              <option value="">All statuses</option>
+              {['DRAFT', 'UPLOADING', 'UPLOADED', 'PROCESSING', 'READY_FOR_REVIEW', 'PUBLISHED', 'FAILED', 'BLOCKED', 'READY', 'REJECTED'].map((status) => (
+                <option key={status} value={status}>{status.replaceAll('_', ' ')}</option>
+              ))}
+            </select>
+          </label>
+          {hasFilters && (
+            <button
+              type="button"
+              onClick={() => {
+                setSelectedChannelId(profile.channels[0]?.id ?? '');
+                setSelectedStatus('');
+                setSearchDraft('');
+                setSearch('');
+                setPage(1);
+              }}
+              className="rounded-control px-2 py-2 text-sm font-medium text-brand-dark hover:underline"
+            >
+              Clear filters
+            </button>
           )}
         </div>
         {isLoadingVideos ? (
           <p role="status" className="p-8 text-center text-sm text-text-muted">Loading your videos…</p>
-        ) : channelVideos.length === 0 ? (
+        ) : videos.length === 0 ? (
           <div className="p-8 text-center">
             {contentError ? (
               <p role="status" className="text-sm text-text-muted">Your video library is unavailable right now.</p>
             ) : (
               <>
-                <h3 className="font-semibold">{selectedChannelId && videos.length > 0 ? 'No videos for this channel' : 'No videos yet'}</h3>
+                <h3 className="font-semibold">{hasFilters ? 'No matching videos' : 'No videos yet'}</h3>
                 <p className="mt-1 text-sm text-text-muted">
-                  {selectedChannelId && videos.length > 0
-                    ? 'Choose another owned channel or upload a new video.'
+                  {hasFilters
+                    ? 'Try a different search or status, or clear the filters.'
                     : 'Upload a video to a channel you own to start building your library.'}
                 </p>
-                <button
-                  type="button"
-                  onClick={() => { setVideoToEdit(null); setUploadIsShort(false); setIsUploadOpen(true); }}
-                  disabled={!selectedChannelId}
-                  className="mt-4 rounded-control bg-brand-action px-4 py-2 text-sm font-semibold text-brand-foreground hover:bg-brand-action-hover disabled:opacity-50"
-                >
-                  Upload video
-                </button>
+                {!hasFilters && (
+                  <button
+                    type="button"
+                    onClick={() => { setVideoToEdit(null); setUploadIsShort(false); setIsUploadOpen(true); }}
+                    disabled={!selectedChannelId}
+                    className="mt-4 rounded-control bg-brand-action px-4 py-2 text-sm font-semibold text-brand-foreground hover:bg-brand-action-hover disabled:opacity-50"
+                  >
+                    Upload video
+                  </button>
+                )}
               </>
             )}
           </div>
@@ -188,7 +242,7 @@ export function ContentPage() {
                 </tr>
               </thead>
               <tbody className="divide-y divide-divider">
-                {channelVideos.map((video) => {
+                {videos.map((video) => {
                   const channel = profile.channels.find((item) => item.id === video.channelId);
                   const isPlayable = ['PUBLISHED', 'READY'].includes(video.status)
                     && video.visibility !== 'PRIVATE';
@@ -241,6 +295,29 @@ export function ContentPage() {
               </tbody>
             </table>
           </div>
+        )}
+        {!isLoadingVideos && !contentError && (videos.length > 0 || page > 1) && (
+          <nav aria-label="Video pagination" className="flex flex-wrap items-center justify-between gap-3 border-t border-divider px-4 py-4 sm:px-5">
+            <span className="text-sm text-text-muted">Page {pagination.page}</span>
+            <div className="flex gap-2">
+              <button
+                type="button"
+                onClick={() => setPage((current) => Math.max(1, current - 1))}
+                disabled={page <= 1}
+                className="rounded-control border border-border px-3 py-2 text-sm font-medium hover:bg-surface-hover disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                Previous
+              </button>
+              <button
+                type="button"
+                onClick={() => setPage((current) => current + 1)}
+                disabled={!pagination.hasMore}
+                className="rounded-control border border-border px-3 py-2 text-sm font-medium hover:bg-surface-hover disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                Next
+              </button>
+            </div>
+          </nav>
         )}
       </div>
 

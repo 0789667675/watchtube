@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import axios from 'axios';
+import Hls from 'hls.js';
 import {
   CheckCircle2,
   ChevronDown,
@@ -35,6 +36,12 @@ interface ShortComment {
   user?: { channels?: { name: string; handle: string; avatarUrl?: string | null }[] };
 }
 
+interface ShortsCommentsResult {
+  key: string;
+  comments: ShortComment[];
+  error: string | null;
+}
+
 export interface ShortsContentProps {
   page: number;
   videos: ViewerVideo[];
@@ -67,53 +74,174 @@ export function ShortsContent({
 
   const [viewMode, setViewMode] = useState<'grid' | 'viewer'>(initialIndex >= 0 ? 'viewer' : 'grid');
   const [currentIndex, setCurrentIndex] = useState(Math.max(0, initialIndex));
+  const [syncedInitialVideoId, setSyncedInitialVideoId] = useState<string | null>(
+    initialIndex >= 0 ? (initialVideoId ?? null) : null,
+  );
   const [isPlaying, setIsPlaying] = useState(true);
   const [isMuted, setIsMuted] = useState(false);
   const [likeStates, setLikeStates] = useState<Record<string, 'liked' | 'disliked' | 'none'>>({});
+  const [likeErrorState, setLikeErrorState] = useState<{ videoId: string; message: string } | null>(null);
   const [shareFeedback, setShareFeedback] = useState<string | null>(null);
   const [showComments, setShowComments] = useState(false);
-  const [comments, setComments] = useState<ShortComment[]>([]);
-  const [isLoadingComments, setIsLoadingComments] = useState(false);
+  const [commentsRequestNonce, setCommentsRequestNonce] = useState(0);
+  const [commentsResult, setCommentsResult] = useState<ShortsCommentsResult | null>(null);
   const [commentInput, setCommentInput] = useState('');
   const [isPostingComment, setIsPostingComment] = useState(false);
-  const [commentError, setCommentError] = useState<string | null>(null);
+  const [commentSubmitError, setCommentSubmitError] = useState<{ videoId: string; message: string } | null>(null);
   const [reportTargetId, setReportTargetId] = useState<string | null>(null);
+  const [shortPlaybackErrorState, setShortPlaybackErrorState] = useState<{ key: string; message: string } | null>(null);
+  const [shortPlaybackAttempt, setShortPlaybackAttempt] = useState(0);
 
   const videoElementRef = useRef<HTMLVideoElement>(null);
+  const hlsRef = useRef<Hls | null>(null);
+  const reactionAuthDeniedRef = useRef(false);
+  const touchStartYRef = useRef<number | null>(null);
   const activeVideo = eligibleVideos[currentIndex] ?? null;
+  const activeVideoId = activeVideo?.id ?? '';
   const activePlaylistUrl = activeVideo?.variants?.find((v) => Boolean(v.playlistUrl))?.playlistUrl;
+  const shortMediaKey = `${activeVideoId}:${activePlaylistUrl ?? ''}:${shortPlaybackAttempt}`;
+  const shortPlaybackError = shortPlaybackErrorState?.key === shortMediaKey
+    ? shortPlaybackErrorState.message
+    : null;
+  const likeError = activeVideoId && likeErrorState?.videoId === activeVideoId
+    ? likeErrorState.message
+    : null;
+  const commentsKey = `${activeVideoId}:${commentsRequestNonce}`;
+  const commentsAreCurrent = commentsResult?.key === commentsKey;
+  const comments = commentsAreCurrent ? commentsResult.comments : [];
+  const commentLoadError = commentsAreCurrent ? commentsResult.error : null;
+  const isLoadingComments = showComments && Boolean(activeVideoId) && !commentsAreCurrent;
+  const commentError = activeVideoId && commentSubmitError?.videoId === activeVideoId
+    ? commentSubmitError.message
+    : null;
 
-  // Sync index if initialVideoId changes
-  useEffect(() => {
-    if (initialVideoId) {
-      const idx = eligibleVideos.findIndex((v) => v.id === initialVideoId);
-      if (idx >= 0) {
-        setCurrentIndex(idx);
-        setViewMode('viewer');
-      }
+  // Synchronize index when initialVideoId changes or arrives after feed load
+  if (initialVideoId && syncedInitialVideoId !== initialVideoId) {
+    const idx = eligibleVideos.findIndex((v) => v.id === initialVideoId);
+    if (idx >= 0) {
+      setSyncedInitialVideoId(initialVideoId);
+      setCurrentIndex(idx);
+      setViewMode('viewer');
     }
-  }, [initialVideoId, eligibleVideos]);
+  }
+
+  // Attach HLS / native playback when active Short changes in viewer mode
+  useEffect(() => {
+    hlsRef.current?.destroy();
+    hlsRef.current = null;
+
+    if (viewMode !== 'viewer' || !activePlaylistUrl) return;
+    const video = videoElementRef.current;
+    if (!video) return;
+
+    if (Hls.isSupported()) {
+      const hls = new Hls();
+      hlsRef.current = hls;
+      let recoveredNetwork = false;
+      hls.loadSource(activePlaylistUrl);
+      hls.attachMedia(video);
+      hls.on(Hls.Events.ERROR, (_event, data) => {
+        if (!data.fatal) return;
+        if (data.type === Hls.ErrorTypes.NETWORK_ERROR && !recoveredNetwork) {
+          recoveredNetwork = true;
+          if (
+            data.details === Hls.ErrorDetails.MANIFEST_LOAD_ERROR ||
+            data.details === Hls.ErrorDetails.MANIFEST_LOAD_TIMEOUT ||
+            data.details === Hls.ErrorDetails.MANIFEST_PARSING_ERROR
+          ) {
+            hls.loadSource(activePlaylistUrl);
+          } else {
+            hls.startLoad();
+          }
+          return;
+        }
+        setShortPlaybackErrorState({
+          key: shortMediaKey,
+          message: 'This Short could not be played.',
+        });
+      });
+    } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
+      video.src = activePlaylistUrl;
+    } else {
+      setShortPlaybackErrorState({
+        key: shortMediaKey,
+        message: 'This browser does not support Short video playback.',
+      });
+    }
+
+    return () => {
+      hlsRef.current?.destroy();
+      hlsRef.current = null;
+    };
+  }, [activePlaylistUrl, viewMode, shortPlaybackAttempt, shortMediaKey]);
+
+  // Synchronize play/pause state with the underlying video element
+  useEffect(() => {
+    const video = videoElementRef.current;
+    if (!video || viewMode !== 'viewer' || !activePlaylistUrl) return;
+    if (isPlaying) {
+      const playPromise = video.play();
+      if (playPromise && typeof playPromise.catch === 'function') {
+        playPromise.catch(() => setIsPlaying(false));
+      }
+    } else {
+      video.pause();
+    }
+  }, [isPlaying, activePlaylistUrl, viewMode]);
+
+  // Hydrate initial reaction status for the active Short when signed in
+  useEffect(() => {
+    if (viewMode !== 'viewer' || !activeVideo?.id || reactionAuthDeniedRef.current) return;
+    const targetId = activeVideo.id;
+    const controller = new AbortController();
+    apiClient
+      .get<{ isLiked: boolean; isDisliked: boolean }>(
+        `/api/v1/videos/${encodeURIComponent(targetId)}/like-status`,
+        { signal: controller.signal },
+      )
+      .then(({ data }) => {
+        setLikeStates((prev) => ({
+          ...prev,
+          [targetId]: data.isLiked ? 'liked' : data.isDisliked ? 'disliked' : 'none',
+        }));
+      })
+      .catch((err) => {
+        if (controller.signal.aborted) return;
+        if (axios.isAxiosError(err) && err.response?.status === 401) {
+          reactionAuthDeniedRef.current = true;
+        }
+      });
+    return () => controller.abort();
+  }, [activeVideo?.id, viewMode]);
 
   // Load comments when comments drawer opens for current active video
   useEffect(() => {
-    if (!showComments || !activeVideo?.id) return;
-    setIsLoadingComments(true);
-    setCommentError(null);
+    if (!showComments || !activeVideoId) return;
+    const fetchKey = `${activeVideoId}:${commentsRequestNonce}`;
     const controller = new AbortController();
     apiClient
-      .get<{ comments: ShortComment[] }>(`/api/v1/videos/${encodeURIComponent(activeVideo.id)}/comments`, {
+      .get<{ comments: ShortComment[] }>(`/api/v1/videos/${encodeURIComponent(activeVideoId)}/comments`, {
         signal: controller.signal,
       })
-      .then(({ data }) => setComments(data.comments || []))
+      .then(({ data }) => {
+        setCommentsResult({
+          key: fetchKey,
+          comments: Array.isArray(data.comments) ? data.comments : [],
+          error: null,
+        });
+      })
       .catch((err) => {
         if (!controller.signal.aborted) {
-          setCommentError(getApiErrorMessage(err, 'Failed to load comments.'));
+          setCommentsResult({
+            key: fetchKey,
+            comments: [],
+            error: getApiErrorMessage(err, 'Failed to load comments.'),
+          });
         }
-      })
-      .finally(() => setIsLoadingComments(false));
+      });
 
     return () => controller.abort();
-  }, [showComments, activeVideo?.id]);
+  }, [showComments, activeVideoId, commentsRequestNonce]);
 
   // Handle keyboard navigation in viewer mode
   useEffect(() => {
@@ -128,7 +256,7 @@ export function ShortsContent({
           setCurrentIndex((prev) => prev + 1);
           setShowComments(false);
         }
-      } else if (e.key === 'ArrowUp' || e.key === 'k') {
+      } else if (e.key === 'ArrowUp') {
         e.preventDefault();
         if (currentIndex > 0) {
           setCurrentIndex((prev) => prev - 1);
@@ -151,6 +279,7 @@ export function ShortsContent({
 
   const toggleLike = async (isDislike: boolean) => {
     if (!activeVideo) return;
+    setLikeErrorState(null);
     const current = likeStates[activeVideo.id] ?? 'none';
     const target = !isDislike
       ? current === 'liked' ? 'none' : 'liked'
@@ -166,9 +295,17 @@ export function ShortsContent({
         ...prev,
         [activeVideo.id]: data.isLiked ? 'liked' : data.isDisliked ? 'disliked' : 'none',
       }));
-    } catch {
+    } catch (err) {
       // Rollback
       setLikeStates((prev) => ({ ...prev, [activeVideo.id]: current }));
+      if (axios.isAxiosError(err) && err.response?.status === 401) {
+        setLikeErrorState({ videoId: activeVideo.id, message: 'Sign in to react to Shorts.' });
+      } else {
+        setLikeErrorState({
+          videoId: activeVideo.id,
+          message: getApiErrorMessage(err, 'Could not update reaction.'),
+        });
+      }
     }
   };
 
@@ -188,20 +325,29 @@ export function ShortsContent({
   const submitShortComment = async (e: FormEvent) => {
     e.preventDefault();
     if (!activeVideo || !commentInput.trim() || isPostingComment) return;
+    const targetVideoId = activeVideo.id;
+    const targetCommentsKey = commentsKey;
     setIsPostingComment(true);
-    setCommentError(null);
+    setCommentSubmitError(null);
     try {
       const { data } = await apiClient.post<ShortComment>(
-        `/api/v1/videos/${encodeURIComponent(activeVideo.id)}/comments`,
+        `/api/v1/videos/${encodeURIComponent(targetVideoId)}/comments`,
         { content: commentInput.trim() },
       );
-      setComments((prev) => [data, ...prev]);
+      setCommentsResult((prev) => ({
+        key: targetCommentsKey,
+        comments: [data, ...(prev?.key === targetCommentsKey ? prev.comments : [])],
+        error: null,
+      }));
       setCommentInput('');
     } catch (err) {
       if (axios.isAxiosError(err) && err.response?.status === 401) {
-        setCommentError('Sign in to post a comment.');
+        setCommentSubmitError({ videoId: targetVideoId, message: 'Sign in to post a comment.' });
       } else {
-        setCommentError(getApiErrorMessage(err, 'Failed to post comment.'));
+        setCommentSubmitError({
+          videoId: targetVideoId,
+          message: getApiErrorMessage(err, 'Failed to post comment.'),
+        });
       }
     } finally {
       setIsPostingComment(false);
@@ -264,18 +410,55 @@ export function ShortsContent({
       {!isLoading && eligibleVideos.length > 0 && viewMode === 'viewer' && activeVideo && (
         <div className="relative mx-auto flex max-w-[540px] items-center justify-center py-2">
           {/* Main 9:16 vertical player container */}
-          <div className="relative aspect-[9/16] w-full max-w-[420px] overflow-hidden rounded-card bg-black shadow-2xl">
+          <div
+            onTouchStart={(e) => {
+              touchStartYRef.current = e.changedTouches[0]?.clientY ?? null;
+            }}
+            onTouchEnd={(e) => {
+              if (touchStartYRef.current == null) return;
+              const endY = e.changedTouches[0]?.clientY ?? touchStartYRef.current;
+              const deltaY = endY - touchStartYRef.current;
+              touchStartYRef.current = null;
+              if (deltaY < -40 && currentIndex < eligibleVideos.length - 1) {
+                setCurrentIndex((prev) => prev + 1);
+                setShowComments(false);
+              } else if (deltaY > 40 && currentIndex > 0) {
+                setCurrentIndex((prev) => prev - 1);
+                setShowComments(false);
+              }
+            }}
+            className="relative aspect-[9/16] w-full max-w-[420px] overflow-hidden rounded-card bg-black shadow-2xl"
+          >
             {activePlaylistUrl ? (
-              <video
-                ref={videoElementRef}
-                src={activePlaylistUrl}
-                autoPlay={isPlaying}
-                loop
-                playsInline
-                muted={isMuted}
-                onClick={() => setIsPlaying((p) => !p)}
-                className="h-full w-full cursor-pointer object-cover"
-              />
+              <>
+                <video
+                  ref={videoElementRef}
+                  autoPlay={isPlaying}
+                  loop
+                  playsInline
+                  muted={isMuted}
+                  onClick={() => setIsPlaying((p) => !p)}
+                  onError={() =>
+                    setShortPlaybackErrorState({
+                      key: shortMediaKey,
+                      message: 'This Short could not be played.',
+                    })
+                  }
+                  className="h-full w-full cursor-pointer object-cover"
+                />
+                {shortPlaybackError && (
+                  <div role="alert" className="absolute inset-0 z-20 flex flex-col items-center justify-center gap-3 bg-black/80 px-6 text-center text-white">
+                    <p className="text-sm">{shortPlaybackError}</p>
+                    <button
+                      type="button"
+                      onClick={() => setShortPlaybackAttempt((c) => c + 1)}
+                      className="rounded-control bg-brand-action px-4 py-1.5 text-xs font-semibold text-brand-foreground"
+                    >
+                      Retry
+                    </button>
+                  </div>
+                )}
+              </>
             ) : activeVideo.thumbnailUrl ? (
               <img
                 src={activeVideo.thumbnailUrl}
@@ -445,6 +628,14 @@ export function ShortsContent({
               <Flag className="h-5 w-5" />
             </button>
 
+            {likeError && (
+              <span role="alert" className="max-w-20 text-center text-[11px] font-medium text-status-warning">
+                {likeError === 'Sign in to react to Shorts.' ? (
+                  <><SignInLink className="underline">Sign in</SignInLink></>
+                ) : likeError}
+              </span>
+            )}
+
             {shareFeedback && (
               <span role="status" className="text-center text-xs font-semibold text-brand-dark">
                 {shareFeedback}
@@ -454,7 +645,7 @@ export function ShortsContent({
 
           {/* Comments side drawer */}
           {showComments && (
-            <div className="absolute right-0 top-0 z-40 flex h-full w-80 flex-col rounded-card border border-border bg-surface-light p-4 shadow-2xl dark:bg-surface-dark">
+            <div className="absolute right-0 top-0 z-40 flex h-full w-full max-w-[420px] flex-col rounded-card border border-border bg-surface-light p-4 shadow-2xl dark:bg-surface-dark sm:w-80">
               <div className="flex items-center justify-between border-b border-divider pb-2">
                 <h3 className="text-sm font-bold">Comments</h3>
                 <button
@@ -470,6 +661,17 @@ export function ShortsContent({
               <div className="flex-1 overflow-y-auto py-3">
                 {isLoadingComments ? (
                   <p className="text-center text-xs text-text-muted">Loading comments…</p>
+                ) : commentLoadError ? (
+                  <div role="alert" className="space-y-2 text-center text-xs text-status-warning">
+                    <p>{commentLoadError}</p>
+                    <button
+                      type="button"
+                      onClick={() => setCommentsRequestNonce((n) => n + 1)}
+                      className="rounded-control border border-border px-3 py-1 font-semibold text-text-primary hover:bg-surface-hover"
+                    >
+                      Retry
+                    </button>
+                  </div>
                 ) : comments.length === 0 ? (
                   <p className="text-center text-xs text-text-muted">No comments yet.</p>
                 ) : (
@@ -487,14 +689,23 @@ export function ShortsContent({
               </div>
 
               <form onSubmit={submitShortComment} className="border-t border-divider pt-2">
-                <input
-                  type="text"
-                  value={commentInput}
-                  onChange={(e) => setCommentInput(e.target.value)}
-                  placeholder="Add a comment…"
-                  maxLength={500}
-                  className="w-full rounded-control border border-border bg-transparent px-3 py-1.5 text-xs focus:border-focus focus:outline-none"
-                />
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    value={commentInput}
+                    onChange={(e) => setCommentInput(e.target.value)}
+                    placeholder="Add a comment…"
+                    maxLength={500}
+                    className="min-w-0 flex-1 rounded-control border border-border bg-transparent px-3 py-1.5 text-xs focus:border-focus focus:outline-none"
+                  />
+                  <button
+                    type="submit"
+                    disabled={!commentInput.trim() || isPostingComment}
+                    className="shrink-0 rounded-control bg-brand-action px-3 py-1.5 text-xs font-semibold text-brand-foreground transition hover:bg-brand-action-hover disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    {isPostingComment ? 'Posting…' : 'Post'}
+                  </button>
+                </div>
                 {commentError && (
                   <p role="alert" className="mt-1 text-xs text-status-warning">
                     {commentError === 'Sign in to post a comment.' ? (

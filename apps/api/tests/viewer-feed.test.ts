@@ -17,7 +17,10 @@ import {
   rankTrendingVideos,
   type TrendingPageQuery,
 } from '../src/routes/feed.route';
-import { createSubscriptionFeedRouter, interactionRouter } from '../src/routes/interaction.route';
+import {
+  createSubscriptionFeedRouter,
+  interactionRouter,
+} from '../src/routes/interaction.route';
 import { JWT_SECRET } from '../src/config/jwt';
 import {
   buildRecommendationCandidateQuery,
@@ -189,6 +192,39 @@ test('trending ranking uses recent valid views, positive likes, comments, and de
   assert.deepEqual(input.map(({ id }) => id), ['more-recent', 'b-tie', 'higher-score', 'a-tie']);
 });
 
+test('trending accepts 24-hour and seven-day UTC windows with category filtering', async () => {
+  const queries: TrendingPageQuery[] = [];
+  const app = express();
+  app.use('/api/v1/feed', createFeedRouter(
+    async () => [],
+    async () => [],
+    async (args) => {
+      queries.push(args);
+      return [];
+    },
+  ));
+  const baseUrl = await startServer(app);
+
+  const day = await fetch(`${baseUrl}/api/v1/feed/trending?window=24h&category=MUSIC`);
+  assert.equal(day.status, 200);
+  const week = await fetch(`${baseUrl}/api/v1/feed/trending?window=7d`);
+  assert.equal(week.status, 200);
+
+  assert.equal(queries[0].category, 'MUSIC');
+  assert.equal(
+    queries[0].baselineStart
+      ? queries[0].windowStart.getTime() - queries[0].baselineStart.getTime()
+      : -1,
+    24 * 60 * 60 * 1000,
+  );
+  const dayAge = Date.now() - queries[0].windowStart.getTime();
+  assert.ok(dayAge >= 24 * 60 * 60 * 1000 - 1000);
+  assert.ok(dayAge <= 24 * 60 * 60 * 1000 + 1000);
+  const weekAge = Date.now() - queries[1].windowStart.getTime();
+  assert.ok(weekAge >= 7 * 24 * 60 * 60 * 1000 - 1000);
+  assert.ok(weekAge <= 7 * 24 * 60 * 60 * 1000 + 1000);
+});
+
 test('trending uses a seven-day activity window, filters ineligible videos, and paginates ranked results', async () => {
   const queries: TrendingPageQuery[] = [];
   let shouldFail = false;
@@ -259,7 +295,9 @@ test('trending uses a seven-day activity window, filters ineligible videos, and 
 
 test('trending SQL applies public eligibility filters and bounds ranked results in the database', () => {
   const windowStart = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
-  const query = buildTrendingQuery({ windowStart, take: 13, skip: 24 });
+  const baselineStart = new Date(windowStart.getTime() - 7 * 24 * 60 * 60 * 1000);
+  const endExclusive = new Date();
+  const query = buildTrendingQuery({ windowStart, baselineStart, endExclusive, take: 13, skip: 24 });
 
   assert.match(query.sql, /video\."status" IN \('READY', 'PUBLISHED'\)/);
   assert.match(query.sql, /video\."visibility" = 'PUBLIC'/);
@@ -269,7 +307,15 @@ test('trending SQL applies public eligibility filters and bounds ranked results 
   assert.match(query.sql, /video_like\."isDislike" = FALSE/);
   assert.match(query.sql, /ORDER BY \(/);
   assert.match(query.sql, /LIMIT .* OFFSET /s);
-  assert.equal(query.values.filter((value) => value === windowStart).length, 3);
+  assert.equal(query.values.filter((value) => value === windowStart).length, 6);
+  assert.equal(query.values.filter((value) => value === baselineStart).length, 3);
+  assert.equal(query.values.filter((value) => value === endExclusive).length, 3);
+  assert.match(query.sql, /view_event\."createdAt" >= \?/);
+  assert.match(query.sql, /view_event\."createdAt" < \?/);
+  assert.match(query.sql, /video_like\."createdAt" >= \?/);
+  assert.match(query.sql, /video_like\."createdAt" < \?/);
+  assert.match(query.sql, /video_comment\."createdAt" >= \?/);
+  assert.match(query.sql, /video_comment\."createdAt" < \?/);
   assert.ok(query.values.includes(1));
   assert.ok(query.values.includes(3));
   assert.ok(query.values.includes(4));
@@ -496,6 +542,10 @@ test('Shorts feed returns only published public Shorts and rejects invalid pagin
   assert.equal(body.videos[0].isShort, true);
   assert.equal(body.pagination.hasMore, true);
   assert.equal((shortsQuery?.where as { isShort?: boolean })?.isShort, true);
+  assert.ok(
+    Boolean((shortsQuery?.select as { variants?: { select?: { playlistUrl?: boolean } } })?.variants?.select?.playlistUrl),
+    'Shorts feed query must include HLS playlistUrl variants for playback',
+  );
 
   const invalid = await fetch(`${baseUrl}/api/v1/feed/shorts?page=0`);
   assert.equal(invalid.status, 400);
@@ -549,11 +599,17 @@ test('subscriptions reject unauthenticated requests and return only public video
     headers: { authorization: `Bearer ${token}` },
   });
   assert.equal(authenticated.status, 200);
-  assert.deepEqual(await authenticated.json(), [video]);
+  assert.deepEqual(await authenticated.json(), {
+    videos: [video],
+    pagination: { page: 1, limit: 12, hasMore: false },
+  });
   assert.deepEqual(query?.where, {
     channelId: { in: [CHANNEL_ID] },
     status: { in: ['READY', 'PUBLISHED'] },
     visibility: 'PUBLIC',
+    isShort: false,
+    copyrightReviewStatus: { not: 'BLOCKED' },
+    channel: { user: { status: { notIn: ['RESTRICTED', 'SUSPENDED'] } } },
   });
 });
 
@@ -879,4 +935,136 @@ test('For You route permits signed-out discovery, personalizes a valid viewer, a
     headers: { authorization: 'Bearer invalid-token' },
   });
   assert.equal(invalidToken.status, 401);
+});
+
+test('home feed validates pagination and enforces deterministic tie-breaking across pages', async () => {
+  const requests: Prisma.VideoFindManyArgs[] = [];
+  const app = express();
+  app.get('/api/v1/videos', createPublicVideosHandler(async (args) => {
+    requests.push(args);
+    return [{ id: 'video-page-2' }];
+  }));
+  const baseUrl = await startServer(app);
+
+  const response = await fetch(`${baseUrl}/api/v1/videos?page=2&limit=5`);
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), [{ id: 'video-page-2' }]);
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].skip, 5);
+  assert.equal(requests[0].take, 5);
+  assert.deepEqual(requests[0].orderBy, [
+    { publishedAt: 'desc' },
+    { createdAt: 'desc' },
+    { id: 'asc' },
+  ]);
+
+  const invalidPage = await fetch(`${baseUrl}/api/v1/videos?page=0`);
+  assert.equal(invalidPage.status, 400);
+  assert.deepEqual(await invalidPage.json(), { error: 'Invalid pagination parameters' });
+
+  const invalidLimit = await fetch(`${baseUrl}/api/v1/videos?limit=51`);
+  assert.equal(invalidLimit.status, 400);
+  assert.deepEqual(await invalidLimit.json(), { error: 'Invalid pagination parameters' });
+});
+
+test('subscriptions feed returns empty immediately when viewer has no channel subscriptions', async () => {
+  let videoLookupCount = 0;
+  const app = express();
+  app.use(createSubscriptionFeedRouter(authenticate(), {
+    async findChannelIds() {
+      return [];
+    },
+    async findVideos() {
+      videoLookupCount += 1;
+      return [];
+    },
+  }));
+  const baseUrl = await startServer(app);
+
+  const response = await fetch(`${baseUrl}/feed/subscriptions`, {
+    headers: { authorization: `Bearer ${token}` },
+  });
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), {
+    videos: [],
+    pagination: { page: 1, limit: 12, hasMore: false },
+  });
+  assert.equal(videoLookupCount, 0, 'Database findVideos must not be queried when viewer has zero subscriptions');
+});
+
+test('subscriptions feed validates pagination and deduplicates channel IDs', async () => {
+  let videoQuery: Prisma.VideoFindManyArgs | undefined;
+  const lookaheadVideos = Array.from({ length: 7 }, (_, index) => ({ id: `subscription-video-${index}` }));
+  const app = express();
+  app.use(createSubscriptionFeedRouter(authenticate(), {
+    async findChannelIds() {
+      return [{ channelId: 'ch-1' }, { channelId: 'ch-1' }, { channelId: 'ch-2' }];
+    },
+    async findVideos(args) {
+      videoQuery = args;
+      return lookaheadVideos;
+    },
+  }));
+  const baseUrl = await startServer(app);
+
+  const response = await fetch(`${baseUrl}/feed/subscriptions?page=2&limit=6`, {
+    headers: { authorization: `Bearer ${token}` },
+  });
+  assert.equal(response.status, 200);
+  const payload = await response.json();
+  assert.equal(payload.videos.length, 6);
+  assert.deepEqual(payload.pagination, { page: 2, limit: 6, hasMore: true });
+  assert.equal(videoQuery?.skip, 6);
+  assert.equal(videoQuery?.take, 7);
+  assert.deepEqual((videoQuery?.where as any)?.channelId?.in, ['ch-1', 'ch-2']);
+  assert.deepEqual(videoQuery?.orderBy, [
+    { publishedAt: 'desc' },
+    { createdAt: 'desc' },
+    { id: 'asc' },
+  ]);
+
+  const invalid = await fetch(`${baseUrl}/feed/subscriptions?page=0`, {
+    headers: { authorization: `Bearer ${token}` },
+  });
+  assert.equal(invalid.status, 400);
+  assert.deepEqual(await invalid.json(), { error: 'Invalid pagination parameters' });
+});
+
+test('For You heavily suppresses a video that the viewer explicitly disliked', () => {
+  const candidates = [
+    recommendationVideo('video-disliked', { category: 'MUSIC', tags: ['acoustic'] }),
+    recommendationVideo('video-neutral', { category: 'SPORTS', tags: ['running'] }),
+  ];
+  const activity: ViewerActivity = {
+    likes: [{
+      videoId: 'video-disliked',
+      category: 'MUSIC',
+      tags: ['acoustic'],
+      channelId: 'channel-video-disliked',
+      isDislike: true,
+      createdAt: recommendationNow,
+    }],
+  };
+  const ranked = rankForYouVideos(candidates, activity, recommendationNow);
+  assert.equal(ranked[0].id, 'video-neutral');
+  assert.equal(ranked[1].id, 'video-disliked');
+});
+
+test('For You prioritizes unwatched candidates ahead of recently completed videos', () => {
+  const recentHistory = {
+    videoId: 'completed-recently',
+    category: 'MUSIC',
+    tags: ['rock'],
+    channelId: 'rock-channel',
+    completed: true,
+    lastPositionSeconds: 180,
+    updatedAt: recommendationNow,
+  };
+  const candidates = [
+    recommendationVideo('completed-recently', { category: 'MUSIC', tags: ['rock'] }),
+    recommendationVideo('unwatched-rock', { category: 'MUSIC', tags: ['rock'] }),
+  ];
+  const ranked = rankForYouVideos(candidates, { watchHistory: [recentHistory] }, recommendationNow);
+  assert.equal(ranked[0].id, 'unwatched-rock');
+  assert.equal(ranked[1].id, 'completed-recently');
 });

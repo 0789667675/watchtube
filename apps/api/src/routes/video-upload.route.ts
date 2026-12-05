@@ -36,6 +36,25 @@ const metadataSchema = z.object({
 });
 const draftSchema = metadataSchema.extend({ channelId: z.string().uuid() });
 const metadataUpdateSchema = metadataSchema;
+const videoListStatusValues = [
+  'DRAFT',
+  'UPLOADING',
+  'UPLOADED',
+  'PROCESSING',
+  'READY_FOR_REVIEW',
+  'PUBLISHED',
+  'FAILED',
+  'BLOCKED',
+  'READY',
+  'REJECTED',
+] as const;
+const videoListQuerySchema = z.object({
+  page: z.coerce.number().int().min(1).max(1000).default(1),
+  limit: z.coerce.number().int().min(1).max(50).default(20),
+  channelId: z.string().uuid().optional(),
+  status: z.enum(videoListStatusValues).optional(),
+  q: z.string().trim().min(1).max(100).optional(),
+});
 const uploadIntentSchema = z.object({
   videoId: z.string().uuid(),
   contentType: z.enum(ALLOWED_CONTENT_TYPES),
@@ -83,7 +102,28 @@ export interface UploadVideo {
   pendingThumbnailStorageKey: string | null;
   pendingThumbnailContentType: string | null;
   pendingThumbnailFileSize: bigint | null;
-  channel: { userId: string; isMonetized?: boolean };
+  duration?: number | null;
+  viewsCount?: number;
+  lowBandwidthReady?: boolean;
+  createdAt?: Date;
+  publishedAt?: Date | null;
+  channel: {
+    id?: string;
+    userId: string;
+    name?: string;
+    handle?: string;
+    avatarUrl?: string | null;
+    isVerified?: boolean;
+    subscriberCount?: number;
+    isMonetized?: boolean;
+  };
+  variants?: {
+    id?: string;
+    videoId?: string;
+    resolution: string;
+    bitrate: number;
+    playlistUrl: string;
+  }[];
 }
 
 export interface UploadVideoSummary {
@@ -103,6 +143,15 @@ export interface UploadVideoSummary {
   copyrightReviewStatus: 'NOT_SCANNED' | 'BLOCKED';
   viewsCount: number;
   createdAt: Date;
+}
+
+export interface VideoListQuery {
+  userId: string;
+  page: number;
+  limit: number;
+  channelId?: string;
+  status?: typeof videoListStatusValues[number];
+  q?: string;
 }
 
 export interface VideoUploadRepository {
@@ -151,7 +200,7 @@ export interface VideoUploadRepository {
     thumbnailUrl?: string;
     playlistUrls?: Record<string, string>;
   }): Promise<boolean>;
-  listVideos(userId: string): Promise<UploadVideoSummary[]>;
+  listVideos(query: VideoListQuery): Promise<UploadVideoSummary[]>;
 }
 
 export interface VideoUploadStorage {
@@ -307,8 +356,28 @@ export function createVideoUploadRouter(dependencies: VideoUploadRouteDependenci
     const userId = getUserId(req, res);
     if (!userId) return;
 
+    const parsed = videoListQuerySchema.safeParse(req.query);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid video list query' });
+      return;
+    }
+
     try {
-      res.status(200).json(await dependencies.repository.listVideos(userId));
+      const { page, limit, ...filters } = parsed.data;
+      const matches = await dependencies.repository.listVideos({
+        userId,
+        page,
+        limit,
+        ...filters,
+      });
+      res.status(200).json({
+        videos: matches.slice(0, limit),
+        pagination: {
+          page,
+          limit,
+          hasMore: matches.length > limit,
+        },
+      });
     } catch (error) {
       sendInternalError(res, error);
     }
@@ -340,6 +409,7 @@ export function createVideoUploadRouter(dependencies: VideoUploadRouteDependenci
         return;
       }
       res.status(200).json({
+        id: video.id,
         videoId: video.id,
         isShort: video.isShort,
         channelId: video.channelId,
@@ -354,6 +424,24 @@ export function createVideoUploadRouter(dependencies: VideoUploadRouteDependenci
         copyrightReviewStatus: video.copyrightReviewStatus,
         status: video.status,
         thumbnailUrl: video.thumbnailUrl,
+        ...(video.viewsCount !== undefined ? { viewsCount: video.viewsCount } : {}),
+        ...(video.duration !== undefined ? { duration: video.duration } : {}),
+        ...(video.lowBandwidthReady !== undefined ? { lowBandwidthReady: video.lowBandwidthReady } : {}),
+        ...(video.createdAt !== undefined ? { createdAt: video.createdAt } : {}),
+        ...(video.publishedAt !== undefined ? { publishedAt: video.publishedAt } : {}),
+        ...(video.channel.name !== undefined && video.channel.handle !== undefined ? {
+          channel: {
+            id: video.channel.id ?? video.channelId,
+            name: video.channel.name,
+            handle: video.channel.handle,
+            avatarUrl: video.channel.avatarUrl ?? null,
+            isVerified: Boolean(video.channel.isVerified),
+            subscriberCount: video.channel.subscriberCount ?? 0,
+          },
+        } : {}),
+        ...(Array.isArray(video.variants) && video.status !== 'BLOCKED' && video.copyrightReviewStatus !== 'BLOCKED'
+          ? { variants: video.variants }
+          : {}),
       });
     } catch (error) {
       sendInternalError(res, error);

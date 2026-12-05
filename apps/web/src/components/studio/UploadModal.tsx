@@ -294,6 +294,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
     const fileError = validateThumbnailFile(selectedFile);
     if (fileError) {
       setError(fileError);
+      setThumbnailError(fileError);
       if (thumbnailInputRef.current) thumbnailInputRef.current.value = '';
       return;
     }
@@ -302,11 +303,14 @@ export const UploadModal: React.FC<UploadModalProps> = ({
       const dimensionError = validateThumbnailDimensions(dimensions.width, dimensions.height, getValues('isShort'));
       if (dimensionError) {
         setError(dimensionError);
+        setThumbnailError(dimensionError);
         if (thumbnailInputRef.current) thumbnailInputRef.current.value = '';
         return;
       }
     } catch (readError) {
-      setError(readError instanceof Error ? readError.message : 'The thumbnail image could not be read.');
+      const msg = readError instanceof Error ? readError.message : 'The thumbnail image could not be read.';
+      setError(msg);
+      setThumbnailError(msg);
       if (thumbnailInputRef.current) thumbnailInputRef.current.value = '';
       return;
     }
@@ -462,6 +466,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
     const pendingThumbnail = thumbnailFile;
     const isShort = getValues('isShort');
     let activeVideoId = videoId;
+    let thumbnailUploadPromise: Promise<void> = Promise.resolve();
 
     const performThumbnailUpload = async (id: string) => {
       if (!pendingThumbnail) return;
@@ -473,13 +478,21 @@ export const UploadModal: React.FC<UploadModalProps> = ({
       }
     };
 
+    const uploadDependencies: UploadWorkflowDependencies = {
+      ...workflowDependencies,
+      verify: async (id) => {
+        await thumbnailUploadPromise;
+        await workflowDependencies.verify(id);
+      },
+    };
+
     try {
       if (activeVideoId && videoStatus === 'UPLOADING') {
         const id = await saveMetadata(getValues());
         activeVideoId = id;
-        void performThumbnailUpload(id);
+        thumbnailUploadPromise = performThumbnailUpload(id);
         await retryVideoUpload(
-          workflowDependencies,
+          uploadDependencies,
           id,
           { contentType: file.type, fileSize: file.size },
           file,
@@ -487,7 +500,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
         );
       } else {
         await startVideoUpload(
-          workflowDependencies,
+          uploadDependencies,
           {
             title: getMetadata(getValues()).title,
             contentType: file.type,
@@ -503,11 +516,12 @@ export const UploadModal: React.FC<UploadModalProps> = ({
             activeVideoId = id;
             setVideoId(id);
             setVideoStatus('UPLOADING');
-            void performThumbnailUpload(id);
+            thumbnailUploadPromise = performThumbnailUpload(id);
           },
           setProgress,
         );
       }
+      await thumbnailUploadPromise;
       setVideoStatus('PROCESSING');
       setPhase('processing');
       onUploaded();
@@ -944,7 +958,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
                 Close
               </button>
               <div className="ml-auto flex flex-wrap justify-end gap-2">
-                {videoId && ['UPLOADED', 'FAILED'].includes(videoStatus) && (
+                {videoId && (phase === 'verify-error' || ['UPLOADED', 'FAILED'].includes(videoStatus)) && (
                   <button type="button" onClick={retryVerification} disabled={isBusy} className="rounded-control border border-border px-4 py-2 text-sm font-semibold disabled:opacity-50">
                     Retry processing
                   </button>
@@ -954,12 +968,12 @@ export const UploadModal: React.FC<UploadModalProps> = ({
                     Publish video
                   </button>
                 )}
-                {file && !['PROCESSING', 'READY_FOR_REVIEW', 'READY', 'PUBLISHED', 'FAILED', 'BLOCKED', 'REJECTED'].includes(videoStatus) && (
+                {file && phase !== 'verify-error' && !['UPLOADED', 'PROCESSING', 'READY_FOR_REVIEW', 'READY', 'PUBLISHED', 'FAILED', 'BLOCKED', 'REJECTED'].includes(videoStatus) && (
                   <button type="button" onClick={beginUpload} disabled={isBusy} className="rounded-control bg-brand-action px-5 py-2 font-bold text-brand-foreground hover:bg-brand-action-hover disabled:opacity-50">
                     {phase === 'upload-error' ? `Retry upload${uploadAttempts > 1 ? ' again' : ''}` : 'Upload video'}
                   </button>
                 )}
-                {['ready', 'ready-to-publish', 'published', 'request-error'].includes(phase) && (
+                {['ready', 'ready-to-publish', 'published', 'request-error', 'upload-error', 'verify-error'].includes(phase) && (
                   <button type="submit" disabled={isBusy} className="rounded-control border border-border px-4 py-2 text-sm font-semibold hover:bg-surface-hover disabled:opacity-50">
                     {videoId ? 'Save changes' : 'Save draft'}
                   </button>

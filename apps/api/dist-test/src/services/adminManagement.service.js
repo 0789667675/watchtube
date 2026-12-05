@@ -15,6 +15,8 @@ exports.acceptInvitation = acceptInvitation;
 exports.suspendAdmin = suspendAdmin;
 exports.restoreAdmin = restoreAdmin;
 exports.revokeAdminPosition = revokeAdminPosition;
+exports.revokeAdminSessions = revokeAdminSessions;
+exports.issueAdminPasswordReset = issueAdminPasswordReset;
 exports.updateAdminPermissions = updateAdminPermissions;
 const node_crypto_1 = __importDefault(require("node:crypto"));
 const bcryptjs_1 = __importDefault(require("bcryptjs"));
@@ -413,6 +415,10 @@ async function suspendAdmin(positionNumber, actorId, reason) {
             where: { id: position.userId },
             data: { status: 'SUSPENDED' },
         }),
+        database_1.db.authSession.updateMany({
+            where: { userId: position.userId, revokedAt: null },
+            data: { revokedAt: new Date() },
+        }),
     ]);
     await (0, audit_service_1.recordAuditEvent)({
         actorId,
@@ -496,6 +502,10 @@ async function revokeAdminPosition(positionNumber, actorId, reason) {
                 role: 'USER',
             },
         }),
+        database_1.db.authSession.updateMany({
+            where: { userId: previousUser.id, revokedAt: null },
+            data: { revokedAt: new Date() },
+        }),
     ]);
     await (0, audit_service_1.recordAuditEvent)({
         actorId,
@@ -519,6 +529,76 @@ async function revokeAdminPosition(positionNumber, actorId, reason) {
         timestamp: new Date(),
     });
     return { success: true, positionNumber, status: 'VACANT' };
+}
+async function revokeAdminSessions(positionNumber, actorId) {
+    const position = await database_1.db.adminPosition.findUnique({
+        where: { positionNumber },
+        include: { user: { select: { id: true, email: true, role: true } } },
+    });
+    if (!position?.userId || !position.user || position.user.role !== 'ADMIN') {
+        throw new Error(`Admin Position ${positionNumber} is not occupied by an ADMIN.`);
+    }
+    const result = await database_1.db.authSession.updateMany({
+        where: { userId: position.userId, revokedAt: null },
+        data: { revokedAt: new Date() },
+    });
+    await (0, audit_service_1.recordAuditEvent)({
+        actorId,
+        actorRole: 'SUPER_ADMIN',
+        action: 'ADMIN_SESSIONS_REVOKED',
+        targetResource: 'ADMIN_POSITION',
+        targetId: String(positionNumber),
+        metadata: {
+            targetUserId: position.userId,
+            targetEmail: position.user.email,
+            revokedSessionCount: result.count,
+        },
+    });
+    return { success: true, revokedSessionCount: result.count };
+}
+async function issueAdminPasswordReset(positionNumber, actorId) {
+    const position = await database_1.db.adminPosition.findUnique({
+        where: { positionNumber },
+        include: { user: { select: { id: true, email: true, role: true } } },
+    });
+    if (!position?.userId || !position.user || position.user.role !== 'ADMIN') {
+        throw new Error(`Admin Position ${positionNumber} is not occupied by an ADMIN.`);
+    }
+    const rawToken = node_crypto_1.default.randomBytes(32).toString('base64url');
+    const tokenHash = hashToken(rawToken);
+    const expiresAt = new Date(Date.now() + 60 * 60 * 1000);
+    await database_1.db.$transaction([
+        database_1.db.passwordResetToken.updateMany({
+            where: { userId: position.userId, usedAt: null },
+            data: { usedAt: new Date() },
+        }),
+        database_1.db.passwordResetToken.create({
+            data: {
+                id: node_crypto_1.default.randomUUID(),
+                userId: position.userId,
+                tokenHash,
+                expiresAt,
+            },
+        }),
+    ]);
+    await (0, audit_service_1.recordAuditEvent)({
+        actorId,
+        actorRole: 'SUPER_ADMIN',
+        action: 'ADMIN_PASSWORD_RESET_ISSUED',
+        targetResource: 'ADMIN_POSITION',
+        targetId: String(positionNumber),
+        metadata: {
+            targetUserId: position.userId,
+            targetEmail: position.user.email,
+            expiresAt: expiresAt.toISOString(),
+        },
+    });
+    return {
+        success: true,
+        positionNumber,
+        expiresAt: expiresAt.toISOString(),
+        resetToken: rawToken,
+    };
 }
 /**
  * Updates an Admin position's assignment and custom permissions.

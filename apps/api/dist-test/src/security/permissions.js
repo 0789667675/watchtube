@@ -13,6 +13,7 @@ exports.BASE_ADMIN_PERMISSIONS = [
     'creator_support.manage',
     'creator_support.assign',
     'creator_support.resolve',
+    'creator_support.escalate',
     'creators.view',
     'creators.support',
     'users.view',
@@ -24,6 +25,8 @@ exports.BASE_ADMIN_PERMISSIONS = [
     'platform.view_health',
     'audit.view_operational',
     'approvals.create',
+    'tasks.view',
+    'tasks.manage',
 ];
 // Additional permissions that can be individually granted to an ADMIN position by the SUPER_ADMIN.
 // Note: Financial intelligence, payout execution, payment secrets, and provider credentials are NEVER here.
@@ -50,6 +53,8 @@ exports.OWNER_ONLY_PERMISSIONS = [
     'finance.view_expenses',
     'finance.manage_payouts',
     'finance.reconcile',
+    'finance.settlements_manage',
+    'finance.creator_financial_view',
     'payments.execute',
     'payments.configure',
     'payments.secrets.manage',
@@ -108,6 +113,9 @@ function hasPermission(user, requiredPermission) {
     }
     // Future MODERATORS: only explicit scoped permissions
     if (user.role === 'MODERATOR') {
+        if (user.moderatorStatus !== 'ACTIVE') {
+            return false;
+        }
         const assigned = user.permissions ?? [];
         return assigned.includes(requiredPermission);
     }

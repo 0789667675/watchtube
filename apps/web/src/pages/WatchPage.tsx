@@ -4,6 +4,7 @@ import { CheckCircle2, Copy, Flag, MessageSquare, ThumbsDown, ThumbsUp } from 'l
 import { Link, useParams } from 'react-router-dom';
 import { apiClient, getApiErrorMessage } from '../api/apiClient';
 import { SignInLink } from '../components/account/SignInLink';
+import { DisplayAdSidebar } from '../components/advertising/DisplayAdSidebar';
 import { ReportModal } from '../components/modals/ReportModal';
 import { VideoPlayer } from '../components/player/VideoPlayer';
 import { VideoCard } from '../components/video/VideoCard';
@@ -59,8 +60,17 @@ interface SubscriptionResult {
   state: SubscriptionState;
 }
 
+function createPlaybackSessionId() {
+  return globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+}
+
 export function WatchPage() {
   const { id = '' } = useParams();
+  return <WatchPageContent key={id} id={id} />;
+}
+
+function WatchPageContent({ id }: { id: string }) {
+  const [playbackSessionId] = useState(createPlaybackSessionId);
   const [videoRequestNumber, setVideoRequestNumber] = useState(0);
   const [videoResult, setVideoResult] = useState<VideoResult>();
   const videoResultIsCurrent = videoResult?.id === id
@@ -68,7 +78,7 @@ export function WatchPage() {
   const video = videoResultIsCurrent ? videoResult.video ?? null : null;
   const videoError = videoResultIsCurrent ? videoResult.error ?? null : null;
   const isLoadingVideo = !videoResultIsCurrent;
-  const channelId = video?.channel.id ?? (video as { channelId?: string })?.channelId;
+  const channelId = video?.channel?.id ?? (video as { channelId?: string })?.channelId;
   const [subscriptionResult, setSubscriptionResult] = useState<SubscriptionResult>();
   const subscriptionState = channelId && subscriptionResult?.channelId === channelId
     ? subscriptionResult.state
@@ -99,8 +109,10 @@ export function WatchPage() {
   const [isPostingReply, setIsPostingReply] = useState(false);
   const [replyError, setReplyError] = useState<string | null>(null);
   const [reportTarget, setReportTarget] = useState<{ id: string; type: 'VIDEO' | 'COMMENT' } | null>(null);
-  const playbackSessionRef = useRef('');
   const playbackRef = useRef({ currentTime: 0, durationWatched: 0, completed: false });
+  const telemetryAuthDeniedRef = useRef(false);
+  const completedReportedRef = useRef(false);
+  const flushTelemetryRef = useRef<(() => void) | null>(null);
   const commentsKey = `${id}:${commentRefresh}`;
   const commentsAreCurrent = commentsResult?.key === commentsKey;
   const comments = commentsAreCurrent ? commentsResult.comments : [];
@@ -116,40 +128,33 @@ export function WatchPage() {
   const isLoadingRelated = !relatedResultIsCurrent;
 
   useEffect(() => {
-    setCommentText('');
-    setCommentError(null);
-    setCommentStatus(null);
-    setCommentLoadError(null);
-    setSubscriptionError(null);
-    setShareStatus(null);
-    setCommentRefresh(0);
-    setRepliesState({});
-    setActiveReplyCommentId(null);
-    setReplyText('');
-    setReplyError(null);
-    setReportTarget(null);
-  }, [id]);
-
-  useEffect(() => {
     if (!id) return;
-    playbackSessionRef.current = globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`;
-    playbackRef.current = { currentTime: 0, durationWatched: 0, completed: false };
-    apiClient.get<{ lastPositionSeconds: number; completed: boolean }>(`/api/v1/analytics/history/${encodeURIComponent(id)}`)
+    const controller = new AbortController();
+    apiClient.get<{ lastPositionSeconds: number; completed: boolean }>(
+      `/api/v1/analytics/history/${encodeURIComponent(id)}`,
+      { signal: controller.signal },
+    )
       .then(({ data }) => {
         if (!data.completed && Number.isFinite(data.lastPositionSeconds)) {
           setInitialPosition(Math.max(0, data.lastPositionSeconds));
         }
       })
-      .catch(() => {
+      .catch((requestError: unknown) => {
+        if (controller.signal.aborted) return;
+        if (axios.isAxiosError(requestError) && requestError.response?.status === 401) {
+          telemetryAuthDeniedRef.current = true;
+        }
         setInitialPosition(0);
       });
+    return () => controller.abort();
   }, [id]);
 
   useEffect(() => {
-    if (!video) return;
+    const videoId = video?.id;
+    if (!videoId) return;
     const controller = new AbortController();
     apiClient.get<{ isLiked: boolean; isDisliked: boolean }>(
-      `/api/v1/videos/${encodeURIComponent(video.id)}/like-status`,
+      `/api/v1/videos/${encodeURIComponent(videoId)}/like-status`,
       { signal: controller.signal },
     )
       .then(({ data }) => {
@@ -169,19 +174,30 @@ export function WatchPage() {
   useEffect(() => {
     const videoId = video?.id;
     if (!videoId) return;
-    const interval = window.setInterval(() => {
+    const sendTelemetry = () => {
+      if (telemetryAuthDeniedRef.current) return;
       const playback = playbackRef.current;
-      if (playback.currentTime <= 0) return;
+      if (playback.currentTime <= 0 && playback.durationWatched <= 0 && !playback.completed) return;
       void apiClient.post('/api/v1/analytics/telemetry', {
         videoId,
-        sessionId: playbackSessionRef.current,
+        sessionId: playbackSessionId,
         currentPosition: playback.currentTime,
         durationWatched: playback.durationWatched,
         completed: playback.completed,
-      }).catch(() => undefined);
-    }, 15000);
-    return () => window.clearInterval(interval);
-  }, [video?.id]);
+      }).catch((requestError: unknown) => {
+        if (axios.isAxiosError(requestError) && requestError.response?.status === 401) {
+          telemetryAuthDeniedRef.current = true;
+        }
+      });
+    };
+    flushTelemetryRef.current = sendTelemetry;
+    const interval = window.setInterval(sendTelemetry, 15000);
+    return () => {
+      window.clearInterval(interval);
+      flushTelemetryRef.current = null;
+      sendTelemetry();
+    };
+  }, [video?.id, playbackSessionId]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -249,16 +265,23 @@ export function WatchPage() {
 
   useEffect(() => {
     const controller = new AbortController();
-    apiClient.get<ViewerVideo[]>('/api/v1/videos', {
+    apiClient.get<ViewerVideo[] | { videos?: ViewerVideo[] }>('/api/v1/videos', {
       params: { limit: 8 },
       signal: controller.signal,
     })
-      .then(({ data }) => setRelatedResult({
-        id,
-        requestNumber: relatedRequestNumber,
-        videos: data.filter((item) => item.id !== id),
-        error: null,
-      }))
+      .then(({ data }) => {
+        const items = Array.isArray(data)
+          ? data
+          : Array.isArray(data?.videos)
+            ? data.videos
+            : [];
+        setRelatedResult({
+          id,
+          requestNumber: relatedRequestNumber,
+          videos: items.filter((item) => item.id !== id),
+          error: null,
+        });
+      })
       .catch((requestError: unknown) => {
         if (!controller.signal.aborted) {
           setRelatedResult({
@@ -288,7 +311,7 @@ export function WatchPage() {
         state: data.isSubscribed ? 'subscribed' : 'not-subscribed',
       });
       setVideoResult((current) => {
-        if (current?.id !== id || !current.video) return current;
+        if (current?.id !== id || !current.video?.channel) return current;
         const currentCount = current.video.channel.subscriberCount ?? 0;
         return {
           ...current,
@@ -524,17 +547,23 @@ export function WatchPage() {
         <div className="overflow-hidden rounded-none bg-black sm:rounded-card">
           {playlistUrl ? (
             <VideoPlayer
+              key={video.id}
               src={playlistUrl}
               initialPosition={initialPosition}
               videoId={video.id}
-              viewerSessionId={playbackSessionRef.current}
+              viewerSessionId={playbackSessionId}
               onProgress={(currentTime, duration, completed) => {
                 playbackRef.current.currentTime = currentTime;
                 playbackRef.current.durationWatched = Math.max(
                   playbackRef.current.durationWatched,
                   currentTime,
                 );
-                playbackRef.current.completed = completed || (duration > 0 && currentTime >= duration);
+                const isDone = completed || (duration > 0 && currentTime >= duration);
+                playbackRef.current.completed = isDone;
+                if (isDone && !completedReportedRef.current) {
+                  completedReportedRef.current = true;
+                  flushTelemetryRef.current?.();
+                }
               }}
             />
           ) : (
@@ -548,27 +577,35 @@ export function WatchPage() {
           <h1 className="text-xl font-bold leading-snug sm:text-2xl">{video.title}</h1>
           <div className="mt-4 flex flex-col gap-4 xl:flex-row xl:items-center xl:justify-between">
             <div className="flex min-w-0 items-center gap-3">
-              <Link to={`/channel/${encodeURIComponent(video.channel.handle)}`} className="h-11 w-11 shrink-0 overflow-hidden rounded-full bg-surface-subtle">
-                {video.channel.avatarUrl ? (
-                  <img src={video.channel.avatarUrl} alt="" className="h-full w-full object-cover" />
-                ) : (
-                  <span className="flex h-full w-full items-center justify-center font-semibold text-text-muted">
-                    {video.channel.name.slice(0, 1).toUpperCase()}
-                  </span>
-                )}
-              </Link>
-              <div className="min-w-0">
-                <Link to={`/channel/${encodeURIComponent(video.channel.handle)}`} className="inline-flex max-w-full items-center gap-1 font-semibold hover:text-brand-dark">
-                  <span className="truncate">{video.channel.name}</span>
-                  {video.channel.isVerified && <CheckCircle2 aria-label="Verified channel" className="h-4 w-4 shrink-0 text-brand-dark" />}
-                </Link>
-                <p className="text-sm text-text-muted">
-                  {video.channel.handle}
-                  {video.channel.subscriberCount != null && (
-                    <> · {new Intl.NumberFormat().format(video.channel.subscriberCount)} subscribers</>
-                  )}
-                </p>
-              </div>
+              {video.channel ? (
+                <>
+                  <Link to={`/channel/${encodeURIComponent(video.channel.handle)}`} className="h-11 w-11 shrink-0 overflow-hidden rounded-full bg-surface-subtle">
+                    {video.channel.avatarUrl ? (
+                      <img src={video.channel.avatarUrl} alt="" className="h-full w-full object-cover" />
+                    ) : (
+                      <span className="flex h-full w-full items-center justify-center font-semibold text-text-muted">
+                        {video.channel.name.slice(0, 1).toUpperCase()}
+                      </span>
+                    )}
+                  </Link>
+                  <div className="min-w-0">
+                    <Link to={`/channel/${encodeURIComponent(video.channel.handle)}`} className="inline-flex max-w-full items-center gap-1 font-semibold hover:text-brand-dark">
+                      <span className="truncate">{video.channel.name}</span>
+                      {video.channel.isVerified && <CheckCircle2 aria-label="Verified channel" className="h-4 w-4 shrink-0 text-brand-dark" />}
+                    </Link>
+                    <p className="text-sm text-text-muted">
+                      {video.channel.handle}
+                      {video.channel.subscriberCount != null && (
+                        <> · {new Intl.NumberFormat().format(video.channel.subscriberCount)} subscribers</>
+                      )}
+                    </p>
+                  </div>
+                </>
+              ) : (
+                <div className="min-w-0">
+                  <p className="font-semibold text-text-muted">Creator channel</p>
+                </div>
+              )}
               {subscriptionState === 'signed-out' ? (
                 <SignInLink className="ml-1 shrink-0 rounded-full bg-brand-action px-4 py-2 text-sm font-semibold text-brand-foreground hover:bg-brand-action-hover">
                   Sign in to subscribe
@@ -594,7 +631,7 @@ export function WatchPage() {
             </div>
             <div className="flex flex-wrap items-center gap-2">
               <span className="rounded-full bg-surface-subtle px-4 py-2 text-sm text-text-muted">
-                {formatViewCount(video.viewsCount)}
+                {formatViewCount(video.viewsCount ?? 0)}
               </span>
               <button
                 type="button"
@@ -610,9 +647,10 @@ export function WatchPage() {
                 onClick={() => void toggleLike(true)}
                 disabled={isUpdatingLike}
                 aria-pressed={likeState === 'disliked'}
+                title={likeState === 'disliked' ? 'Remove not interested feedback' : 'Do not recommend videos like this'}
                 className={`inline-flex min-h-11 items-center gap-2 rounded-full px-4 py-2 text-sm font-medium disabled:opacity-60 ${likeState === 'disliked' ? 'bg-brand-light/20 text-brand-dark' : 'bg-surface-subtle hover:bg-surface-hover'}`}
               >
-                <ThumbsDown className="h-4 w-4" /> Dislike
+                <ThumbsDown className="h-4 w-4" /> {likeState === 'disliked' ? 'Not interested (undo)' : 'Not interested'}
               </button>
               <button
                 type="button"
@@ -639,7 +677,7 @@ export function WatchPage() {
 
           <div className="mt-4 rounded-card bg-surface-subtle p-4">
             <p className="mb-2 text-sm font-semibold">
-              {formatViewCount(video.viewsCount)}
+              {formatViewCount(video.viewsCount ?? 0)}
               {formatPublishedDate(video.publishedAt, video.createdAt) && <> · {formatPublishedDate(video.publishedAt, video.createdAt)}</>}
             </p>
             <p className="whitespace-pre-wrap text-sm">{video.description || 'No description provided.'}</p>
@@ -649,6 +687,7 @@ export function WatchPage() {
       </div>
 
       <aside className="px-4 pb-8 sm:px-0 lg:row-span-2 lg:pt-1">
+        <DisplayAdSidebar videoId={video?.id} channelId={channelId} />
         <h2 className="mb-4 text-lg font-bold">Up next</h2>
         {isLoadingRelated ? (
           <LoadingState label="Loading related videos…" />

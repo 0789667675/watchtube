@@ -208,12 +208,19 @@ export const AdminDashboard: React.FC = () => {
         </div>
 
         <div className="flex items-center gap-3">
-          {isSuperAdmin && (
+          {isSuperAdmin ? (
             <Link
-              to="/admin/revenue"
-              className="rounded-control bg-surface-subtle px-3 py-2 text-sm font-medium text-text-secondary hover:text-text-primary focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+              to="/x7K2mN9pQ4vL8sR3wZ6cT1yH"
+              className="rounded-control bg-purple-500/10 border border-purple-500/20 px-3 py-2 text-xs font-semibold text-purple-600 dark:text-purple-400 hover:bg-purple-500/20 flex items-center gap-1.5"
             >
-              Shorts Monetization Rates
+              <ShieldAlert className="w-3.5 h-3.5" /> Founder Portal (13 Sections)
+            </Link>
+          ) : (
+            <Link
+              to="/b4D8nK1vF7jQ2xM6cR9tW3pL"
+              className="rounded-control bg-blue-500/10 border border-blue-500/20 px-3 py-2 text-xs font-semibold text-blue-600 dark:text-blue-400 hover:bg-blue-500/20 flex items-center gap-1.5"
+            >
+              <LifeBuoy className="w-3.5 h-3.5" /> Partner Operations Portal (9 Sections)
             </Link>
           )}
           <ThemeToggle />

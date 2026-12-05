@@ -78,6 +78,30 @@ test('API errors distinguish unavailable services from route failures', async ()
       }, 'fallback'),
       /bucket permissions.*CORS/,
     );
+    assert.equal(
+      getApiErrorMessage({
+        isAxiosError: true,
+        config: { url: '/api/v1/studio/comments' },
+        response: { status: 403, data: { error: 'You do not have permission to manage this channel.' } },
+      }, 'fallback'),
+      'You do not have permission to manage this channel.',
+    );
+    assert.equal(
+      getApiErrorMessage({
+        isAxiosError: true,
+        config: { url: '/api/v1/videos/upload-intent' },
+        response: { status: 429, data: { error: 'Too many upload requests. Please wait before trying again.' } },
+      }, 'fallback'),
+      'Too many upload requests. Please wait before trying again.',
+    );
+    assert.equal(
+      getApiErrorMessage({
+        isAxiosError: true,
+        config: { url: '/api/v1/auth/register' },
+        response: { status: 403, data: 'Forbidden' },
+      }, 'Account creation failed.'),
+      'Account creation failed.',
+    );
 
     // Plain JavaScript Error objects preserve descriptive errors without masking
     assert.equal(

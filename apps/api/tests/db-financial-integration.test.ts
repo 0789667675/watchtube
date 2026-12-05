@@ -31,6 +31,10 @@ import {
   WalletLedgerService,
 } from '../src/services/finance/ledger.service';
 import {
+  getFinancialSchemaCapabilities,
+  LEGACY_ATTRIBUTION_LINE_SELECT,
+} from '../src/services/finance/schemaCapabilities';
+import {
   createPrismaPayoutEligibilityChecker,
   hashMsisdn,
   MockAirtelMoneySandboxAdapter,
@@ -260,15 +264,24 @@ describe('Workstream C: Real PostgreSQL & Redis Financial Persistence Integratio
       },
     });
 
-    await prisma.escrowHold.create({
-      data: {
-        id: escrowHoldId,
-        videoId: heldVideoId,
-        claimId: copyrightClaimId,
-        heldAmountCents: 0n,
-        status: 'HELD',
-      },
-    });
+    const caps = await getFinancialSchemaCapabilities(prisma);
+    if (caps.hasEscrowCurrency) {
+      await prisma.escrowHold.create({
+        data: {
+          id: escrowHoldId,
+          videoId: heldVideoId,
+          claimId: copyrightClaimId,
+          heldAmountCents: 0n,
+          status: 'HELD',
+        },
+        select: { id: true },
+      });
+    } else {
+      await prisma.$executeRaw`
+        INSERT INTO "EscrowHold" ("id", "videoId", "claimId", "heldAmountCents", "status", "createdAt")
+        VALUES (${escrowHoldId}::uuid, ${heldVideoId}::uuid, ${copyrightClaimId}::uuid, 0::bigint, 'HELD'::"EscrowStatus", NOW())
+      `;
+    }
   });
 
   after(async () => {
@@ -1155,6 +1168,7 @@ describe('Workstream C: Real PostgreSQL & Redis Financial Persistence Integratio
     const persistedLines = await prisma.adRevenueAttributionLine.findMany({
       where: { reconciliationId: batch1.reconciliationId },
       orderBy: { externalReportId: 'asc' },
+      select: LEGACY_ATTRIBUTION_LINE_SELECT,
     });
     assert.equal(persistedLines.length, 3);
 

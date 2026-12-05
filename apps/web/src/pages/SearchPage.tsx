@@ -106,7 +106,9 @@ export function SearchContent({
                       <span className="block truncate font-semibold">
                         {channel.name}{channel.isVerified && <span className="sr-only">, verified</span>}
                       </span>
-                      <span className="block truncate text-sm text-text-muted">@{channel.handle}</span>
+                      <span className="block truncate text-sm text-text-muted">
+                        {channel.handle.startsWith('@') ? channel.handle : `@${channel.handle}`}
+                      </span>
                       <span className="block text-xs text-text-muted">
                         {new Intl.NumberFormat().format(channel.subscriberCount)} subscribers
                       </span>

@@ -483,6 +483,9 @@ export function startWorker(): void {
         console.error(`[Worker] Redis is unavailable${code}; video processing will resume after reconnection.`);
     });
     activeWorker = createWorker(activeRedisConnection);
+    activeWorker.on('ready', () => {
+        console.log('[Worker] Queue processing ready for video-transcode.');
+    });
     activeWorker.on('error', (error: NodeJS.ErrnoException) => {
         if (redisFailureLogged) return;
         redisFailureLogged = true;

@@ -10,17 +10,18 @@ export const RECOMMENDATION_CONFIG = {
   watch: {
     completed: 2.2,
     engaged: 1.2,
-    brief: 0.2,
+    brief: 0.05,
   },
   like: 2.8,
   dislike: -3.2,
-  comment: 1.6,
+  comment: 0.8,
   validView: 0.45,
   categoryRelevance: 4,
   tagRelevance: 3,
   negativeInterestScale: 0.8,
   interestConfidenceSignals: 10,
   subscribedChannelBonus: 1.25,
+  unwatchedBonus: 0.5,
   recencyScaleDays: 14,
   recencyWeight: 1.1,
   popularityWeight: 0.15,
@@ -59,6 +60,7 @@ export interface LikeSignal extends ActivityVideo {
 }
 
 export interface CommentSignal extends ActivityVideo {
+  videoId?: string;
   createdAt: Date;
 }
 
@@ -135,6 +137,7 @@ function buildInterestProfile(activity: ViewerActivity, now: number) {
   const positiveTags = new Map<string, number>();
   const negativeTags = new Map<string, number>();
   const subscriptionChannelIds = new Set(activity.subscriptionChannelIds ?? []);
+  const dislikedVideoIds = new Set<string>();
 
   const addSignal = (signal: ActivityVideo, rawWeight: number, at: Date) => {
     const weight = rawWeight * signalRecencyWeight(at, now);
@@ -153,15 +156,21 @@ function buildInterestProfile(activity: ViewerActivity, now: number) {
   for (const signal of activity.watchHistory ?? []) {
     const weight = signal.completed
       ? RECOMMENDATION_CONFIG.watch.completed
-      : signal.lastPositionSeconds >= 30
+      : signal.lastPositionSeconds >= 45
         ? RECOMMENDATION_CONFIG.watch.engaged
         : RECOMMENDATION_CONFIG.watch.brief;
     addSignal(signal, weight, signal.updatedAt);
   }
   for (const signal of activity.likes ?? []) {
+    if (signal.isDislike) {
+      dislikedVideoIds.add(signal.videoId);
+    }
     addSignal(signal, signal.isDislike ? RECOMMENDATION_CONFIG.dislike : RECOMMENDATION_CONFIG.like, signal.createdAt);
   }
+  const meaningfulComments = new Set<string>();
   for (const signal of activity.comments ?? []) {
+    if (signal.videoId && meaningfulComments.has(signal.videoId)) continue;
+    if (signal.videoId) meaningfulComments.add(signal.videoId);
     addSignal(signal, RECOMMENDATION_CONFIG.comment, signal.createdAt);
   }
   for (const signal of activity.validViews ?? []) {
@@ -189,6 +198,7 @@ function buildInterestProfile(activity: ViewerActivity, now: number) {
       total(negativeCategories) / RECOMMENDATION_CONFIG.interestConfidenceSignals,
     ),
     subscriptionChannelIds,
+    dislikedVideoIds,
   };
 }
 
@@ -308,23 +318,33 @@ export function rankForYouVideos(
       ? Math.log1p(Math.max(0, candidate.viewsCount)) / Math.log1p(maxViews)
       : 0;
     const relevance = candidateRelevance(candidate, profile);
+    const isDisliked = profile.dislikedVideoIds.has(candidate.id);
+    const isWatched = watchedById.has(candidate.id);
     const subscriptionBonus = profile.subscriptionChannelIds.has(candidate.channelId)
       ? RECOMMENDATION_CONFIG.subscribedChannelBonus
       : 0;
+    const unwatchedBonus = !isWatched && !isDisliked
+      ? RECOMMENDATION_CONFIG.unwatchedBonus
+      : 0;
     const baseScore = relevance
       + subscriptionBonus
+      + unwatchedBonus
       + recency * RECOMMENDATION_CONFIG.recencyWeight
       + popularity * RECOMMENDATION_CONFIG.popularityWeight;
-    const repeatMultiplier = watchedMultiplier(watchedById.get(candidate.id), nowMs);
+    const repeatMultiplier = isDisliked
+      ? 0.05
+      : watchedMultiplier(watchedById.get(candidate.id), nowMs);
 
     return {
       candidate,
       relevance,
       recency,
       publishedAt: publishedAt.getTime(),
-      score: baseScore >= 0
-        ? baseScore * repeatMultiplier
-        : baseScore * (2 - repeatMultiplier),
+      score: isDisliked
+        ? -10.0 + (baseScore >= 0 ? baseScore * 0.05 : baseScore)
+        : baseScore >= 0
+          ? baseScore * repeatMultiplier
+          : baseScore * (2 - repeatMultiplier),
     };
   }).sort((left, right) => (
     right.score - left.score
@@ -382,6 +402,7 @@ export function buildViewerActivityQueries(userId: string) {
       take: RECOMMENDATION_CONFIG.activityLimit,
       orderBy: { createdAt: 'desc' },
       select: {
+        videoId: true,
         createdAt: true,
         video: { select: { category: true, tags: true, channelId: true } },
       },
@@ -433,6 +454,7 @@ const databaseRepository: ForYouRepository = {
       })),
       comments: comments.map((signal) => ({
         ...signal.video,
+        videoId: signal.videoId,
         createdAt: signal.createdAt,
       })),
       validViews: validViews.map((signal) => ({

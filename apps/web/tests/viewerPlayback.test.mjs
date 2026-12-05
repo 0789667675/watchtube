@@ -37,7 +37,7 @@ test('WatchPage implements comment replies, optimistic reactions with rollback, 
 
   // VideoPlayer receives videoId and viewerSessionId for advertising resilience
   assert.match(source, /videoId=\{video\.id\}/);
-  assert.match(source, /viewerSessionId=\{playbackSessionRef\.current\}/);
+  assert.match(source, /viewerSessionId=\{playbackSessionId\}/);
 });
 
 test('VideoPlayer implements advertising resilience with fail-open behavior and telemetry', async () => {
@@ -142,4 +142,39 @@ test('ShortsContent renders vertical 9:16 presentation, duration limit, and filt
   } finally {
     await vite.close();
   }
+});
+
+test('Phase 7 player, WatchPage, and ShortsPage reliability fixes preserve HLS, state resets, telemetry safety, and ad isolation', async () => {
+  const [watchSource, playerSource, shortsSource] = await Promise.all([
+    readFile(watchPageUrl, 'utf8'),
+    readFile(videoPlayerUrl, 'utf8'),
+    readFile(shortsPageUrl, 'utf8'),
+  ]);
+
+  // WatchPage isolates per-video reaction, session, and position state per route id and silences repeated telemetry after 401
+  assert.match(watchSource, /<WatchPageContent\s+key=\{id\}\s+id=\{id\}\s*\/>/);
+  assert.match(watchSource, /useState<[^>]+>\('none'\)/);
+  assert.match(watchSource, /telemetryAuthDeniedRef = useRef\(false\)/);
+  assert.match(watchSource, /telemetryAuthDeniedRef\.current = true/);
+  assert.match(watchSource, /flushTelemetryRef\.current\?\.\(\)/);
+
+  // ShortsPage uses hls.js for MSE playback, syncs video.play()/pause(), avoids 'k' key collision, and renders accessible Post button
+  assert.match(shortsSource, /import Hls from 'hls\.js'/);
+  assert.match(shortsSource, /Hls\.isSupported\(\)/);
+  assert.match(shortsSource, /video\.play\(\)/);
+  assert.match(shortsSource, /video\.pause\(\)/);
+  assert.doesNotMatch(shortsSource, /e\.key === 'ArrowUp' \|\| e\.key === 'k'/);
+  assert.match(shortsSource, /max-w-\[420px\].*sm:w-80/);
+  assert.match(shortsSource, /isPostingComment \? 'Posting…' : 'Post'/);
+  assert.match(shortsSource, /Sign in to react to Shorts/);
+
+  // VideoPlayer keeps ad expiry side-effect outside setAdState updater and clears stale video state on src change
+  const intervalBlock = playerSource.match(/const interval = setInterval\([\s\S]*?1000\);/)?.[0] ?? '';
+  assert.ok(intervalBlock.length > 0);
+  assert.doesNotMatch(intervalBlock, /finishAd\(|dispatchAdCompletion\(/);
+  assert.match(playerSource, /adState\?\.isServing && adState\.remainingSeconds <= 0/);
+  assert.match(playerSource, /setLevels\(\[\]\)/);
+  assert.match(playerSource, /hls\.recoverMediaError\(\)/);
+  assert.match(playerSource, /MANIFEST_LOAD_ERROR[\s\S]*hls\.loadSource\(src\)/);
+  assert.match(shortsSource, /MANIFEST_LOAD_ERROR[\s\S]*hls\.loadSource\(activePlaylistUrl\)/);
 });

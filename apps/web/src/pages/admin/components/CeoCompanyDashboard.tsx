@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { apiClient } from '../../../api/apiClient';
+import { formatMinorUnits } from '../../../utils/currency';
 import {
   Users,
   Video,
@@ -39,24 +40,75 @@ interface CompanyOverviewData {
   };
 }
 
+interface FinancialCurrencyBucket {
+  grossAdRevenueCents: string;
+  platformShareCents: string;
+  creatorPoolCents: string;
+  totalPayoutsCents: string;
+  activeEscrowHeldCents: string;
+  currency: string;
+}
+
 interface FinancialData {
-  summary: {
-    grossAdRevenueCents: string;
-    platformShareCents: string;
-    creatorPoolCents: string;
-    totalPayoutsCents: string;
-    activeEscrowHeldCents: string;
-    currency: string;
+  migrationStatus?: {
+    multiCurrencySchema: boolean;
+    reconciliationEventLog: boolean;
+    escrowEventLog: boolean;
+    channelCurrencyDesignation: boolean;
   };
+  summary: FinancialCurrencyBucket;
+  summaryByCurrency?: Record<string, FinancialCurrencyBucket>;
+  escrowSummaryByCurrency?: Record<string, {
+    currency: string;
+    activeCount: number;
+    resolvedCount: number;
+    activeHeldCents: string;
+  }>;
   reconciliationStatus: {
     isConfigured: boolean;
     message: string;
   };
+  recentReconciliations?: Array<{
+    id: string;
+    monthYear: string;
+    currency: string;
+    grossProviderRevenueCents: string;
+    platformShareCents: string;
+    creatorPoolCents: string;
+    status: string;
+    revisionNumber?: number;
+    supersedesReconciliationId?: string | null;
+    finalizedAt: string | null;
+    events?: Array<{ id: string; eventType: string; newStatus: string; createdAt: string }>;
+  }>;
+  recentEscrowHolds?: Array<{
+    id: string;
+    videoTitle?: string | null;
+    claimId: string;
+    heldAmountCents: string;
+    currency: string;
+    status: string;
+    createdAt: string;
+    resolvedAt: string | null;
+    events?: Array<{ id: string; eventType: string; newStatus: string; heldAfterCents: string; createdAt: string }>;
+  }>;
+  recentPaymentTransactions?: Array<{
+    transactionId: string;
+    kind: string;
+    provider: string;
+    amountCents: string;
+    currency: string;
+    maskedPhone: string;
+    status: string;
+    reconciliationRequired: boolean;
+    createdAt: string;
+  }>;
   recentTransactions: Array<{
     id: string;
     type: string;
     amountCents: string;
     balanceAfterCents: string;
+    currency?: string;
     status: string;
     referenceId: string;
     createdAt: string;
@@ -77,15 +129,30 @@ interface HealthData {
   timestamp: string;
 }
 
-export const CeoCompanyDashboard: React.FC = () => {
-  const [overview, setOverview] = useState<CompanyOverviewData | null>(null);
-  const [finances, setFinances] = useState<FinancialData | null>(null);
-  const [health, setHealth] = useState<HealthData | null>(null);
-  const [isLoading, setIsLoading] = useState(true);
-  const [error, setError] = useState('');
+interface CeoCompanyDashboardProps {
+  initialOverview?: CompanyOverviewData | null;
+  initialFinances?: FinancialData | null;
+  initialHealth?: HealthData | null;
+  initialError?: string;
+}
+
+export const CeoCompanyDashboard: React.FC<CeoCompanyDashboardProps> = ({
+  initialOverview = null,
+  initialFinances = null,
+  initialHealth = null,
+  initialError = '',
+}) => {
+  const [overview, setOverview] = useState<CompanyOverviewData | null>(initialOverview);
+  const [finances, setFinances] = useState<FinancialData | null>(initialFinances);
+  const [health, setHealth] = useState<HealthData | null>(initialHealth);
+  const [isLoading, setIsLoading] = useState(!initialOverview && !initialFinances && !initialError);
+  const [error, setError] = useState(initialError);
   const [refreshKey, setRefreshKey] = useState(0);
 
   useEffect(() => {
+    if ((initialOverview || initialFinances || initialError) && refreshKey === 0) {
+      return;
+    }
     let isCurrent = true;
     const fetchCeoData = async () => {
       setIsLoading(true);
@@ -119,14 +186,9 @@ export const CeoCompanyDashboard: React.FC = () => {
     };
   }, [refreshKey]);
 
-  const formatCents = (centsStr: string | undefined) => {
-    if (!centsStr) return '0 RWF';
-    try {
-      const num = Number(centsStr);
-      return `${num.toLocaleString()} RWF`;
-    } catch {
-      return `${centsStr} RWF`;
-    }
+  const formatCents = (centsStr: string | undefined, currencyCode?: string) => {
+    if (!centsStr) return formatMinorUnits('0', currencyCode || finances?.summary.currency || 'RWF');
+    return formatMinorUnits(centsStr, currencyCode || finances?.summary.currency || 'RWF');
   };
 
   if (isLoading) {
@@ -245,48 +307,117 @@ export const CeoCompanyDashboard: React.FC = () => {
           </span>
         </div>
 
-        {/* Financial Numbers Grid */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-          <div className="p-3.5 rounded-lg bg-surface-subtle border border-border-light dark:border-border-dark">
-            <div className="text-xs text-text-muted">Gross Ad Revenue</div>
-            <div className="text-xl font-bold mt-1 text-green-600 font-display">
-              {formatCents(finances?.summary.grossAdRevenueCents)}
-            </div>
-            <div className="text-[11px] text-text-muted mt-1">Total recorded ad impressions</div>
-          </div>
+        {/* Currency-Separated Intelligence Grids (never summed across currencies) */}
+        {(() => {
+          const buckets = finances?.summaryByCurrency && Object.keys(finances.summaryByCurrency).length > 0
+            ? Object.values(finances.summaryByCurrency)
+            : finances?.summary
+              ? [finances.summary]
+              : [];
+          return (
+            <div className="space-y-4">
+              {buckets.map((bucket) => (
+                <div key={bucket.currency} className="space-y-2">
+                  <div className="text-xs font-semibold text-text-secondary uppercase tracking-wider">
+                    Currency Bucket: {bucket.currency} (Isolated Totals — No Cross-Currency Blending)
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+                    <div className="p-3.5 rounded-lg bg-surface-subtle border border-border-light dark:border-border-dark">
+                      <div className="text-xs text-text-muted">Gross Provider Revenue</div>
+                      <div className="text-lg font-bold mt-1 text-green-600 font-display">
+                        {formatCents(bucket.grossAdRevenueCents, bucket.currency)}
+                      </div>
+                      <div className="text-[11px] text-text-muted mt-1">Reconciled in {bucket.currency}</div>
+                    </div>
 
-          <div className="p-3.5 rounded-lg bg-surface-subtle border border-border-light dark:border-border-dark">
-            <div className="text-xs text-text-muted">Platform Share</div>
-            <div className="text-xl font-bold mt-1 text-brand-dark font-display">
-              {formatCents(finances?.summary.platformShareCents)}
-            </div>
-            <div className="text-[11px] text-text-muted mt-1">WatchTube operating share</div>
-          </div>
+                    <div className="p-3.5 rounded-lg bg-surface-subtle border border-border-light dark:border-border-dark">
+                      <div className="text-xs text-text-muted">Platform Share</div>
+                      <div className="text-lg font-bold mt-1 text-brand-dark font-display">
+                        {formatCents(bucket.platformShareCents, bucket.currency)}
+                      </div>
+                      <div className="text-[11px] text-text-muted mt-1">WatchTube attributable share</div>
+                    </div>
 
-          <div className="p-3.5 rounded-lg bg-surface-subtle border border-border-light dark:border-border-dark">
-            <div className="text-xs text-text-muted">Creator Earnings Pool</div>
-            <div className="text-xl font-bold mt-1 text-purple-600 font-display">
-              {formatCents(finances?.summary.creatorPoolCents)}
-            </div>
-            <div className="text-[11px] text-text-muted mt-1">Creator allocation pool</div>
-          </div>
+                    <div className="p-3.5 rounded-lg bg-surface-subtle border border-border-light dark:border-border-dark">
+                      <div className="text-xs text-text-muted">Creator Earnings Pool</div>
+                      <div className="text-lg font-bold mt-1 text-purple-600 font-display">
+                        {formatCents(bucket.creatorPoolCents, bucket.currency)}
+                      </div>
+                      <div className="text-[11px] text-text-muted mt-1">Retained in {bucket.currency}</div>
+                    </div>
 
-          <div className="p-3.5 rounded-lg bg-surface-subtle border border-border-light dark:border-border-dark">
-            <div className="text-xs text-text-muted">Active Copyright Escrows</div>
-            <div className="text-xl font-bold mt-1 text-amber-600 font-display">
-              {formatCents(finances?.summary.activeEscrowHeldCents)}
+                    <div className="p-3.5 rounded-lg bg-surface-subtle border border-border-light dark:border-border-dark">
+                      <div className="text-xs text-text-muted">Settled Payouts</div>
+                      <div className="text-lg font-bold mt-1 text-blue-600 font-display">
+                        {formatCents(bucket.totalPayoutsCents, bucket.currency)}
+                      </div>
+                      <div className="text-[11px] text-text-muted mt-1">Confirmed mobile money disbursements</div>
+                    </div>
+
+                    <div className="p-3.5 rounded-lg bg-surface-subtle border border-border-light dark:border-border-dark">
+                      <div className="text-xs text-text-muted">Active Copyright Escrows</div>
+                      <div className="text-lg font-bold mt-1 text-amber-600 font-display">
+                        {formatCents(bucket.activeEscrowHeldCents, bucket.currency)}
+                      </div>
+                      <div className="text-[11px] text-text-muted mt-1">Temporarily withheld in {bucket.currency}</div>
+                    </div>
+                  </div>
+                </div>
+              ))}
             </div>
-            <div className="text-[11px] text-text-muted mt-1">Temporarily withheld during disputes</div>
-          </div>
-        </div>
+          );
+        })()}
 
         {/* Honest Disclosure Alert */}
         <div className="p-4 rounded-lg bg-amber-500/10 border border-amber-500/20 text-xs text-text-muted space-y-1">
           <div className="font-semibold text-amber-700 dark:text-amber-400 flex items-center gap-1.5">
-            <AlertTriangle className="w-4 h-4" /> Provider Settlement Status
+            <AlertTriangle className="w-4 h-4" /> Provider Settlement &amp; Financial Immutability Status
           </div>
           <p>{finances?.reconciliationStatus.message}</p>
+          {finances?.migrationStatus && !finances.migrationStatus.multiCurrencySchema && (
+            <p className="font-medium text-amber-700 dark:text-amber-300">
+              Multi-currency audit migration (`proposed_multi_currency_migration.sql`) has not yet been applied to PostgreSQL; running in legacy-compatible read mode.
+            </p>
+          )}
         </div>
+
+        {/* Immutable Escrow Holds & Reconciliation Revision History */}
+        {(finances?.recentEscrowHolds && finances.recentEscrowHolds.length > 0) && (
+          <div className="space-y-2">
+            <h4 className="text-xs font-semibold uppercase tracking-wider text-text-muted">
+              Copyright Escrow Holds &amp; Event History
+            </h4>
+            <div className="overflow-x-auto border border-border-light dark:border-border-dark rounded-lg">
+              <table className="w-full text-left text-xs">
+                <thead className="bg-surface-subtle border-b border-border-light dark:border-border-dark text-text-muted">
+                  <tr>
+                    <th className="p-2.5">Claim / Video</th>
+                    <th className="p-2.5">Held Amount</th>
+                    <th className="p-2.5">Status</th>
+                    <th className="p-2.5">Audit Events</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-border-light dark:divide-border-dark">
+                  {finances.recentEscrowHolds.map((esc) => (
+                    <tr key={esc.id}>
+                      <td className="p-2.5">
+                        <div className="font-medium text-text-primary">{esc.videoTitle || esc.claimId}</div>
+                        <div className="text-[11px] font-mono text-text-muted">Claim: {esc.claimId}</div>
+                      </td>
+                      <td className="p-2.5 font-mono font-semibold">
+                        {formatCents(esc.heldAmountCents, esc.currency)}
+                      </td>
+                      <td className="p-2.5">{esc.status}</td>
+                      <td className="p-2.5 text-text-muted">
+                        {esc.events?.length ?? 0} immutable event(s)
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
 
         {/* Recent Transactions Ledger */}
         <div className="space-y-3">
@@ -321,10 +452,10 @@ export const CeoCompanyDashboard: React.FC = () => {
                         </span>
                       </td>
                       <td className="p-2.5 font-semibold text-green-600">
-                        {formatCents(tx.amountCents)}
+                        {formatCents(tx.amountCents, tx.currency)}
                       </td>
                       <td className="p-2.5 text-text-muted">
-                        {formatCents(tx.balanceAfterCents)}
+                        {formatCents(tx.balanceAfterCents, tx.currency)}
                       </td>
                       <td className="p-2.5">
                         <span className="text-status-success font-medium">{tx.status}</span>

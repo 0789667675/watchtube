@@ -37,6 +37,25 @@ const metadataSchema = zod_1.z.object({
 });
 const draftSchema = metadataSchema.extend({ channelId: zod_1.z.string().uuid() });
 const metadataUpdateSchema = metadataSchema;
+const videoListStatusValues = [
+    'DRAFT',
+    'UPLOADING',
+    'UPLOADED',
+    'PROCESSING',
+    'READY_FOR_REVIEW',
+    'PUBLISHED',
+    'FAILED',
+    'BLOCKED',
+    'READY',
+    'REJECTED',
+];
+const videoListQuerySchema = zod_1.z.object({
+    page: zod_1.z.coerce.number().int().min(1).max(1000).default(1),
+    limit: zod_1.z.coerce.number().int().min(1).max(50).default(20),
+    channelId: zod_1.z.string().uuid().optional(),
+    status: zod_1.z.enum(videoListStatusValues).optional(),
+    q: zod_1.z.string().trim().min(1).max(100).optional(),
+});
 const uploadIntentSchema = zod_1.z.object({
     videoId: zod_1.z.string().uuid(),
     contentType: zod_1.z.enum(ALLOWED_CONTENT_TYPES),
@@ -154,8 +173,27 @@ function createVideoUploadRouter(dependencies) {
         const userId = getUserId(req, res);
         if (!userId)
             return;
+        const parsed = videoListQuerySchema.safeParse(req.query);
+        if (!parsed.success) {
+            res.status(400).json({ error: 'Invalid video list query' });
+            return;
+        }
         try {
-            res.status(200).json(await dependencies.repository.listVideos(userId));
+            const { page, limit, ...filters } = parsed.data;
+            const matches = await dependencies.repository.listVideos({
+                userId,
+                page,
+                limit,
+                ...filters,
+            });
+            res.status(200).json({
+                videos: matches.slice(0, limit),
+                pagination: {
+                    page,
+                    limit,
+                    hasMore: matches.length > limit,
+                },
+            });
         }
         catch (error) {
             sendInternalError(res, error);
@@ -186,6 +224,7 @@ function createVideoUploadRouter(dependencies) {
                 return;
             }
             res.status(200).json({
+                id: video.id,
                 videoId: video.id,
                 isShort: video.isShort,
                 channelId: video.channelId,
@@ -200,6 +239,24 @@ function createVideoUploadRouter(dependencies) {
                 copyrightReviewStatus: video.copyrightReviewStatus,
                 status: video.status,
                 thumbnailUrl: video.thumbnailUrl,
+                ...(video.viewsCount !== undefined ? { viewsCount: video.viewsCount } : {}),
+                ...(video.duration !== undefined ? { duration: video.duration } : {}),
+                ...(video.lowBandwidthReady !== undefined ? { lowBandwidthReady: video.lowBandwidthReady } : {}),
+                ...(video.createdAt !== undefined ? { createdAt: video.createdAt } : {}),
+                ...(video.publishedAt !== undefined ? { publishedAt: video.publishedAt } : {}),
+                ...(video.channel.name !== undefined && video.channel.handle !== undefined ? {
+                    channel: {
+                        id: video.channel.id ?? video.channelId,
+                        name: video.channel.name,
+                        handle: video.channel.handle,
+                        avatarUrl: video.channel.avatarUrl ?? null,
+                        isVerified: Boolean(video.channel.isVerified),
+                        subscriberCount: video.channel.subscriberCount ?? 0,
+                    },
+                } : {}),
+                ...(Array.isArray(video.variants) && video.status !== 'BLOCKED' && video.copyrightReviewStatus !== 'BLOCKED'
+                    ? { variants: video.variants }
+                    : {}),
             });
         }
         catch (error) {

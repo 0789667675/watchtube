@@ -140,6 +140,29 @@ function authenticate(status = 'GOOD_STANDING') {
     strict_1.default.deepEqual((0, feed_route_1.rankTrendingVideos)(input).map(({ id }) => id), ['higher-score', 'more-recent', 'a-tie', 'b-tie']);
     strict_1.default.deepEqual(input.map(({ id }) => id), ['more-recent', 'b-tie', 'higher-score', 'a-tie']);
 });
+(0, node_test_1.test)('trending accepts 24-hour and seven-day UTC windows with category filtering', async () => {
+    const queries = [];
+    const app = (0, express_1.default)();
+    app.use('/api/v1/feed', (0, feed_route_1.createFeedRouter)(async () => [], async () => [], async (args) => {
+        queries.push(args);
+        return [];
+    }));
+    const baseUrl = await startServer(app);
+    const day = await fetch(`${baseUrl}/api/v1/feed/trending?window=24h&category=MUSIC`);
+    strict_1.default.equal(day.status, 200);
+    const week = await fetch(`${baseUrl}/api/v1/feed/trending?window=7d`);
+    strict_1.default.equal(week.status, 200);
+    strict_1.default.equal(queries[0].category, 'MUSIC');
+    strict_1.default.equal(queries[0].baselineStart
+        ? queries[0].windowStart.getTime() - queries[0].baselineStart.getTime()
+        : -1, 24 * 60 * 60 * 1000);
+    const dayAge = Date.now() - queries[0].windowStart.getTime();
+    strict_1.default.ok(dayAge >= 24 * 60 * 60 * 1000 - 1000);
+    strict_1.default.ok(dayAge <= 24 * 60 * 60 * 1000 + 1000);
+    const weekAge = Date.now() - queries[1].windowStart.getTime();
+    strict_1.default.ok(weekAge >= 7 * 24 * 60 * 60 * 1000 - 1000);
+    strict_1.default.ok(weekAge <= 7 * 24 * 60 * 60 * 1000 + 1000);
+});
 (0, node_test_1.test)('trending uses a seven-day activity window, filters ineligible videos, and paginates ranked results', async () => {
     const queries = [];
     let shouldFail = false;
@@ -203,7 +226,9 @@ function authenticate(status = 'GOOD_STANDING') {
 });
 (0, node_test_1.test)('trending SQL applies public eligibility filters and bounds ranked results in the database', () => {
     const windowStart = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
-    const query = (0, feed_route_1.buildTrendingQuery)({ windowStart, take: 13, skip: 24 });
+    const baselineStart = new Date(windowStart.getTime() - 7 * 24 * 60 * 60 * 1000);
+    const endExclusive = new Date();
+    const query = (0, feed_route_1.buildTrendingQuery)({ windowStart, baselineStart, endExclusive, take: 13, skip: 24 });
     strict_1.default.match(query.sql, /video\."status" IN \('READY', 'PUBLISHED'\)/);
     strict_1.default.match(query.sql, /video\."visibility" = 'PUBLIC'/);
     strict_1.default.match(query.sql, /video\."copyrightReviewStatus" <> 'BLOCKED'/);
@@ -212,7 +237,15 @@ function authenticate(status = 'GOOD_STANDING') {
     strict_1.default.match(query.sql, /video_like\."isDislike" = FALSE/);
     strict_1.default.match(query.sql, /ORDER BY \(/);
     strict_1.default.match(query.sql, /LIMIT .* OFFSET /s);
-    strict_1.default.equal(query.values.filter((value) => value === windowStart).length, 3);
+    strict_1.default.equal(query.values.filter((value) => value === windowStart).length, 6);
+    strict_1.default.equal(query.values.filter((value) => value === baselineStart).length, 3);
+    strict_1.default.equal(query.values.filter((value) => value === endExclusive).length, 3);
+    strict_1.default.match(query.sql, /view_event\."createdAt" >= \?/);
+    strict_1.default.match(query.sql, /view_event\."createdAt" < \?/);
+    strict_1.default.match(query.sql, /video_like\."createdAt" >= \?/);
+    strict_1.default.match(query.sql, /video_like\."createdAt" < \?/);
+    strict_1.default.match(query.sql, /video_comment\."createdAt" >= \?/);
+    strict_1.default.match(query.sql, /video_comment\."createdAt" < \?/);
     strict_1.default.ok(query.values.includes(1));
     strict_1.default.ok(query.values.includes(3));
     strict_1.default.ok(query.values.includes(4));
@@ -406,6 +439,7 @@ function authenticate(status = 'GOOD_STANDING') {
     strict_1.default.equal(body.videos[0].isShort, true);
     strict_1.default.equal(body.pagination.hasMore, true);
     strict_1.default.equal(shortsQuery?.where?.isShort, true);
+    strict_1.default.ok(Boolean(shortsQuery?.select?.variants?.select?.playlistUrl), 'Shorts feed query must include HLS playlistUrl variants for playback');
     const invalid = await fetch(`${baseUrl}/api/v1/feed/shorts?page=0`);
     strict_1.default.equal(invalid.status, 400);
 });
@@ -450,11 +484,17 @@ function authenticate(status = 'GOOD_STANDING') {
         headers: { authorization: `Bearer ${token}` },
     });
     strict_1.default.equal(authenticated.status, 200);
-    strict_1.default.deepEqual(await authenticated.json(), [video]);
+    strict_1.default.deepEqual(await authenticated.json(), {
+        videos: [video],
+        pagination: { page: 1, limit: 12, hasMore: false },
+    });
     strict_1.default.deepEqual(query?.where, {
         channelId: { in: [CHANNEL_ID] },
         status: { in: ['READY', 'PUBLISHED'] },
         visibility: 'PUBLIC',
+        isShort: false,
+        copyrightReviewStatus: { not: 'BLOCKED' },
+        channel: { user: { status: { notIn: ['RESTRICTED', 'SUSPENDED'] } } },
     });
 });
 (0, node_test_1.test)('reaction status route is registered before any reaction write and requires authentication', async () => {
@@ -733,4 +773,125 @@ function authenticate(status = 'GOOD_STANDING') {
         headers: { authorization: 'Bearer invalid-token' },
     });
     strict_1.default.equal(invalidToken.status, 401);
+});
+(0, node_test_1.test)('home feed validates pagination and enforces deterministic tie-breaking across pages', async () => {
+    const requests = [];
+    const app = (0, express_1.default)();
+    app.get('/api/v1/videos', (0, feed_route_1.createPublicVideosHandler)(async (args) => {
+        requests.push(args);
+        return [{ id: 'video-page-2' }];
+    }));
+    const baseUrl = await startServer(app);
+    const response = await fetch(`${baseUrl}/api/v1/videos?page=2&limit=5`);
+    strict_1.default.equal(response.status, 200);
+    strict_1.default.deepEqual(await response.json(), [{ id: 'video-page-2' }]);
+    strict_1.default.equal(requests.length, 1);
+    strict_1.default.equal(requests[0].skip, 5);
+    strict_1.default.equal(requests[0].take, 5);
+    strict_1.default.deepEqual(requests[0].orderBy, [
+        { publishedAt: 'desc' },
+        { createdAt: 'desc' },
+        { id: 'asc' },
+    ]);
+    const invalidPage = await fetch(`${baseUrl}/api/v1/videos?page=0`);
+    strict_1.default.equal(invalidPage.status, 400);
+    strict_1.default.deepEqual(await invalidPage.json(), { error: 'Invalid pagination parameters' });
+    const invalidLimit = await fetch(`${baseUrl}/api/v1/videos?limit=51`);
+    strict_1.default.equal(invalidLimit.status, 400);
+    strict_1.default.deepEqual(await invalidLimit.json(), { error: 'Invalid pagination parameters' });
+});
+(0, node_test_1.test)('subscriptions feed returns empty immediately when viewer has no channel subscriptions', async () => {
+    let videoLookupCount = 0;
+    const app = (0, express_1.default)();
+    app.use((0, interaction_route_1.createSubscriptionFeedRouter)(authenticate(), {
+        async findChannelIds() {
+            return [];
+        },
+        async findVideos() {
+            videoLookupCount += 1;
+            return [];
+        },
+    }));
+    const baseUrl = await startServer(app);
+    const response = await fetch(`${baseUrl}/feed/subscriptions`, {
+        headers: { authorization: `Bearer ${token}` },
+    });
+    strict_1.default.equal(response.status, 200);
+    strict_1.default.deepEqual(await response.json(), {
+        videos: [],
+        pagination: { page: 1, limit: 12, hasMore: false },
+    });
+    strict_1.default.equal(videoLookupCount, 0, 'Database findVideos must not be queried when viewer has zero subscriptions');
+});
+(0, node_test_1.test)('subscriptions feed validates pagination and deduplicates channel IDs', async () => {
+    let videoQuery;
+    const lookaheadVideos = Array.from({ length: 7 }, (_, index) => ({ id: `subscription-video-${index}` }));
+    const app = (0, express_1.default)();
+    app.use((0, interaction_route_1.createSubscriptionFeedRouter)(authenticate(), {
+        async findChannelIds() {
+            return [{ channelId: 'ch-1' }, { channelId: 'ch-1' }, { channelId: 'ch-2' }];
+        },
+        async findVideos(args) {
+            videoQuery = args;
+            return lookaheadVideos;
+        },
+    }));
+    const baseUrl = await startServer(app);
+    const response = await fetch(`${baseUrl}/feed/subscriptions?page=2&limit=6`, {
+        headers: { authorization: `Bearer ${token}` },
+    });
+    strict_1.default.equal(response.status, 200);
+    const payload = await response.json();
+    strict_1.default.equal(payload.videos.length, 6);
+    strict_1.default.deepEqual(payload.pagination, { page: 2, limit: 6, hasMore: true });
+    strict_1.default.equal(videoQuery?.skip, 6);
+    strict_1.default.equal(videoQuery?.take, 7);
+    strict_1.default.deepEqual(videoQuery?.where?.channelId?.in, ['ch-1', 'ch-2']);
+    strict_1.default.deepEqual(videoQuery?.orderBy, [
+        { publishedAt: 'desc' },
+        { createdAt: 'desc' },
+        { id: 'asc' },
+    ]);
+    const invalid = await fetch(`${baseUrl}/feed/subscriptions?page=0`, {
+        headers: { authorization: `Bearer ${token}` },
+    });
+    strict_1.default.equal(invalid.status, 400);
+    strict_1.default.deepEqual(await invalid.json(), { error: 'Invalid pagination parameters' });
+});
+(0, node_test_1.test)('For You heavily suppresses a video that the viewer explicitly disliked', () => {
+    const candidates = [
+        recommendationVideo('video-disliked', { category: 'MUSIC', tags: ['acoustic'] }),
+        recommendationVideo('video-neutral', { category: 'SPORTS', tags: ['running'] }),
+    ];
+    const activity = {
+        likes: [{
+                videoId: 'video-disliked',
+                category: 'MUSIC',
+                tags: ['acoustic'],
+                channelId: 'channel-video-disliked',
+                isDislike: true,
+                createdAt: recommendationNow,
+            }],
+    };
+    const ranked = (0, recommendation_service_1.rankForYouVideos)(candidates, activity, recommendationNow);
+    strict_1.default.equal(ranked[0].id, 'video-neutral');
+    strict_1.default.equal(ranked[1].id, 'video-disliked');
+});
+(0, node_test_1.test)('For You prioritizes unwatched candidates ahead of recently completed videos', () => {
+    const recentHistory = {
+        videoId: 'completed-recently',
+        category: 'MUSIC',
+        tags: ['rock'],
+        channelId: 'rock-channel',
+        completed: true,
+        lastPositionSeconds: 180,
+        updatedAt: recommendationNow,
+    };
+    const candidates = [
+        recommendationVideo('completed-recently', { category: 'MUSIC', tags: ['rock'] }),
+        recommendationVideo('unwatched-rock', { category: 'MUSIC', tags: ['rock'] }),
+    ];
+    const ranked = (0, recommendation_service_1.rankForYouVideos)(candidates, { watchHistory: [recentHistory] }, recommendationNow);
+    strict_1.default.equal(ranked[0].id, 'unwatched-rock');
+    strict_1.default.equal(ranked[1].id, 'completed-recently');
 });

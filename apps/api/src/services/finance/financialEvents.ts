@@ -13,7 +13,7 @@ export interface BaseFinancialEvent {
   channelId?: string;
   creatorUserId?: string;
   amountCents: bigint;
-  currency: typeof LEDGER_CURRENCY;
+  currency: string;
   timestamp: Date;
 }
 

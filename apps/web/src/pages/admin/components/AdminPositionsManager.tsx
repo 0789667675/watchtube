@@ -12,6 +12,8 @@ import {
   X,
   Edit2,
   Lock,
+  KeyRound,
+  LogOut,
 } from 'lucide-react';
 
 interface AdminPosition {
@@ -80,6 +82,8 @@ export const AdminPositionsManager: React.FC = () => {
     positionNumber: number;
   } | null>(null);
   const [actionInProgress, setActionInProgress] = useState(false);
+  const [passwordResetLink, setPasswordResetLink] = useState('');
+  const [copiedResetLink, setCopiedResetLink] = useState(false);
 
   useEffect(() => {
     let isCurrent = true;
@@ -162,6 +166,38 @@ export const AdminPositionsManager: React.FC = () => {
     }
   };
 
+  const handleIssuePasswordReset = async (positionNumber: number) => {
+    if (!confirm('Issue a one-time password reset link for this partner? This revokes their existing reset requests.')) return;
+    try {
+      const res = await apiClient.post<{
+        success: boolean;
+        resetToken: string;
+        expiresAt: string;
+      }>(`/api/v1/admin/management/positions/${positionNumber}/password-reset`);
+      setPasswordResetLink(`${window.location.origin}/auth/reset-password?token=${encodeURIComponent(res.data.resetToken)}`);
+      setCopiedResetLink(false);
+    } catch (err: any) {
+      alert(err.response?.data?.error || 'Failed to issue partner password reset.');
+    }
+  };
+
+  const handleCopyResetLink = () => {
+    if (!passwordResetLink) return;
+    navigator.clipboard.writeText(passwordResetLink);
+    setCopiedResetLink(true);
+    setTimeout(() => setCopiedResetLink(false), 2500);
+  };
+
+  const handleRevokeSessions = async (positionNumber: number) => {
+    if (!confirm('Revoke every active session for this partner immediately?')) return;
+    try {
+      await apiClient.post(`/api/v1/admin/management/positions/${positionNumber}/sessions/revoke`);
+      alert('All active partner sessions were revoked.');
+    } catch (err: any) {
+      alert(err.response?.data?.error || 'Failed to revoke partner sessions.');
+    }
+  };
+
   const handleExecuteAction = async () => {
     if (!confirmAction) return;
     setActionInProgress(true);
@@ -216,6 +252,22 @@ export const AdminPositionsManager: React.FC = () => {
     }
   };
 
+  const handleResendInvitation = async (invId: string, positionNumber: number) => {
+    if (!confirm('Issue a fresh activation link and replace the previous invitation link?')) return;
+    try {
+      const res = await apiClient.post<{ inviteToken: string }>(
+        `/api/v1/admin/management/invitations/${invId}/resend`,
+      );
+      setInvitePosition(positionNumber);
+      setIsInviteOpen(true);
+      setGeneratedInviteLink(`${window.location.origin}/auth/accept-invite?token=${res.data.inviteToken}`);
+      setCopiedLink(false);
+      setRefreshKey((k) => k + 1);
+    } catch (err: any) {
+      alert(err.response?.data?.error || 'Failed to resend invitation.');
+    }
+  };
+
   if (isLoading) {
     return (
       <div className="py-16 text-center text-text-muted space-y-3">
@@ -247,6 +299,32 @@ export const AdminPositionsManager: React.FC = () => {
           </p>
         </div>
       </div>
+
+      {passwordResetLink && (
+        <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-4 text-xs space-y-2">
+          <p className="font-semibold text-amber-800 dark:text-amber-200">
+            One-time partner password reset link issued
+          </p>
+          <p className="text-text-muted">
+            Send this link through a secure channel. It expires automatically and must not be stored in this document.
+          </p>
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              readOnly
+              value={passwordResetLink}
+              className="min-w-0 flex-1 rounded-control border border-border bg-surface-light px-3 py-2 font-mono text-[10px] text-text-primary dark:bg-surface-dark"
+            />
+            <button
+              type="button"
+              onClick={handleCopyResetLink}
+              className="inline-flex items-center gap-1 rounded-control border border-border px-3 py-2 font-semibold"
+            >
+              {copiedResetLink ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+              {copiedResetLink ? 'Copied' : 'Copy'}
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* The 3 Admin Positions Cards */}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
@@ -387,6 +465,20 @@ export const AdminPositionsManager: React.FC = () => {
                     >
                       <UserX className="w-3.5 h-3.5" /> Revoke
                     </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleRevokeSessions(posNum)}
+                      className="py-1.5 px-2.5 rounded-control bg-surface-subtle hover:bg-surface-hover text-xs font-medium border border-border transition flex items-center gap-1"
+                    >
+                      <LogOut className="w-3.5 h-3.5" /> Revoke sessions
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleIssuePasswordReset(posNum)}
+                      className="py-1.5 px-2.5 rounded-control bg-surface-subtle hover:bg-surface-hover text-xs font-medium border border-border transition flex items-center gap-1"
+                    >
+                      <KeyRound className="w-3.5 h-3.5" /> Password reset
+                    </button>
                   </>
                 )}
               </div>
@@ -439,13 +531,22 @@ export const AdminPositionsManager: React.FC = () => {
                     </td>
                     <td className="p-2.5 text-right">
                       {inv.status === 'PENDING' && (
-                        <button
-                          type="button"
-                          onClick={() => handleRevokeInvitation(inv.id)}
-                          className="px-2 py-1 rounded text-red-600 hover:bg-red-500/10 font-medium transition"
-                        >
-                          Revoke
-                        </button>
+                        <div className="flex justify-end gap-2">
+                          <button
+                            type="button"
+                            onClick={() => void handleResendInvitation(inv.id, inv.positionNumber)}
+                            className="px-2 py-1 rounded text-brand-primary hover:bg-brand-primary/10 font-medium transition"
+                          >
+                            Resend
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleRevokeInvitation(inv.id)}
+                            className="px-2 py-1 rounded text-red-600 hover:bg-red-500/10 font-medium transition"
+                          >
+                            Revoke
+                          </button>
+                        </div>
                       )}
                     </td>
                   </tr>

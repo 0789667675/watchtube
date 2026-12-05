@@ -24,7 +24,7 @@ function isCommentDeletion(value: unknown, commentId: string): boolean {
 
 export function CommentsPage() {
   const { profile } = useOutletContext<StudioOutletContext>();
-  const [selectedChannelId, setSelectedChannelId] = useState(profile.channels[0]?.id ?? '');
+  const [selectedChannelId] = useState(profile.channels[0]?.id ?? '');
   const [page, setPage] = useState(1);
   const [searchInput, setSearchInput] = useState('');
   const [search, setSearch] = useState('');
@@ -52,8 +52,12 @@ export function CommentsPage() {
       .then(({ data }) => {
         if (controller.signal.aborted) return;
         if (isStudioCommentPage(data)) {
-          if (data.page > data.totalPages) {
+          if (data.totalPages > 0 && data.page > data.totalPages) {
             setPage(data.totalPages);
+            return;
+          }
+          if (data.totalPages === 0 && data.page > 1) {
+            setPage(1);
             return;
           }
           setRequestResult({ key: requestKey, status: 'ready', data });
@@ -144,26 +148,7 @@ export function CommentsPage() {
           <h1 className="text-2xl font-bold tracking-tight">Comments</h1>
           <p className="mt-1 text-sm text-text-muted">Review and moderate comments on videos you own.</p>
         </div>
-        {profile.channels.length > 1 ? (
-          <label className="flex items-center gap-2 text-sm font-medium">
-            Channel
-            <select
-              value={selectedChannelId}
-              disabled={Boolean(deletingCommentId)}
-              onChange={(event) => {
-                setSelectedChannelId(event.target.value);
-                setPage(1);
-                setActionError('');
-                setNotice('');
-              }}
-              className="max-w-56 rounded-control border border-border bg-surface-light px-3 py-2 dark:bg-surface-dark"
-            >
-              {profile.channels.map((channel) => (
-                <option key={channel.id} value={channel.id}>{channel.name}</option>
-              ))}
-            </select>
-          </label>
-        ) : selectedChannel ? (
+        {selectedChannel ? (
           <p className="text-sm font-medium text-text-muted">{selectedChannel.name}</p>
         ) : null}
       </header>

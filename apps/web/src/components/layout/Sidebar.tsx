@@ -2,6 +2,7 @@ import { Home, TrendingUp, Video, Upload, Clapperboard, UserRound, Shield, Spark
 import { NavLink } from 'react-router-dom';
 import { useAuth } from '../../auth/useAuth';
 import { ChannelAvatar } from '../account/ChannelAvatar';
+import { ADMIN_ROUTES } from '../../config/adminRoutes';
 
 interface SidebarProps {
   onNavigate?: () => void;
@@ -75,10 +76,17 @@ export function Sidebar({ onNavigate, autoFocusFirst = false }: SidebarProps) {
         <Upload className="h-5 w-5 shrink-0" />
         Creator Studio
       </NavLink>
-      {state.status === 'authenticated' &&
-        (state.user.role === 'ADMIN' || state.user.role === 'SUPER_ADMIN') && (
+      {state.status === 'authenticated' && (
+        state.user.role === 'ADMIN'
+        || state.user.role === 'SUPER_ADMIN'
+        || state.user.role === 'MODERATOR'
+      ) && (
           <NavLink
-            to="/admin"
+            to={state.user.role === 'SUPER_ADMIN'
+              ? ADMIN_ROUTES.FOUNDER_PORTAL
+              : state.user.role === 'MODERATOR'
+                ? ADMIN_ROUTES.MODERATOR_PORTAL
+                : ADMIN_ROUTES.PARTNER_ADMIN_PORTAL}
             onClick={onNavigate}
             className={({ isActive }: { isActive: boolean }) =>
               `mt-1 flex min-h-11 items-center gap-4 rounded-control px-4 py-3 text-sm font-medium transition focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus ${

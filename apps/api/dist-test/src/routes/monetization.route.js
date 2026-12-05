@@ -36,7 +36,9 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.monetizationRouter = void 0;
+exports.monetizationRouter = exports.adEventRateLimitMap = exports.decisionRateLimitMap = void 0;
+exports.checkIpRateLimit = checkIpRateLimit;
+exports.isIpRateLimited = isIpRateLimited;
 exports.createAdDecisionRouter = createAdDecisionRouter;
 exports.createAdEventRouter = createAdEventRouter;
 exports.createAdConfigRouter = createAdConfigRouter;
@@ -49,7 +51,11 @@ const database_1 = require("@watchtube/database");
 const auth_1 = require("../middleware/auth");
 const admin_1 = require("../middleware/admin");
 const advertising_1 = require("../services/advertising");
+const finance_1 = require("../services/finance");
+const schemaCapabilities_1 = require("../services/finance/schemaCapabilities");
+const currencies_1 = require("../services/finance/currencies");
 const ads_1 = require("../config/ads");
+const settlements_route_1 = require("./settlements.route");
 const VALID_PLACEMENTS_SET = new Set([
     'PRE_ROLL',
     'MID_ROLL',
@@ -65,7 +71,20 @@ const VIDEO_PLACEMENTS_SET = new Set([
 ]);
 const MAX_RATE_LIMIT_ENTRIES = 5000;
 const decisionRateLimitMap = new Map();
+exports.decisionRateLimitMap = decisionRateLimitMap;
 const adEventRateLimitMap = new Map();
+exports.adEventRateLimitMap = adEventRateLimitMap;
+const RATE_LIMIT_LUA = `
+local current = redis.call('INCR', KEYS[1])
+if current == 1 then
+    redis.call('EXPIRE', KEYS[1], tonumber(ARGV[1]))
+end
+if current > tonumber(ARGV[2]) then
+    return 1
+else
+    return 0
+end
+`;
 function resolveClientIp(req) {
     if (req.app?.get?.('trust proxy') && req.ip) {
         return req.ip;
@@ -97,6 +116,19 @@ function isIpRateLimited(store, ip, maxPerMinute) {
     }
     entry.count += 1;
     return false;
+}
+async function checkIpRateLimit(redisClient, fallbackStore, scope, ip, maxPerMinute) {
+    if (redisClient) {
+        try {
+            const key = `ratelimit:${scope}:${ip}`;
+            const result = await redisClient.eval(RATE_LIMIT_LUA, 1, key, 60, maxPerMinute);
+            return Number(result) === 1;
+        }
+        catch {
+            console.warn(`[RateLimit] Redis rate limiter error for ${scope}; falling back to local memory store.`);
+        }
+    }
+    return isIpRateLimited(fallbackStore, ip, maxPerMinute);
 }
 function resolveDbProviderPlacements(prov) {
     if (Array.isArray(prov.supportedPlacements) && prov.supportedPlacements.length > 0) {
@@ -132,7 +164,7 @@ function createAdDecisionRouter(options = {}) {
     const secret = options.secret || (0, ads_1.resolveAdsTrackingSecret)();
     router.post('/decision', async (req, res) => {
         const clientIp = resolveClientIp(req);
-        if (isIpRateLimited(decisionRateLimitMap, clientIp, 120)) {
+        if (await checkIpRateLimit(options.redisClient, decisionRateLimitMap, 'decision', clientIp, 120)) {
             return res.status(429).json({
                 error: 'Too many ad decision requests. Please try again shortly.',
             });
@@ -254,7 +286,18 @@ function createAdDecisionRouter(options = {}) {
 }
 const adEventSchema = zod_1.z.object({
     token: zod_1.z.string().min(10, 'Tracking token is required'),
-    eventType: zod_1.z.enum([
+    eventType: zod_1.z.preprocess((val) => {
+        if (typeof val !== 'string')
+            return val;
+        const upper = val.toUpperCase().trim();
+        if (upper === 'COMPLETE')
+            return 'AD_COMPLETED';
+        if (upper === 'SKIP')
+            return 'AD_SKIPPED';
+        if (upper.startsWith('AD_'))
+            return upper;
+        return `AD_${upper}`;
+    }, zod_1.z.enum([
         'AD_REQUEST',
         'AD_LOADED',
         'AD_IMPRESSION',
@@ -266,7 +309,7 @@ const adEventSchema = zod_1.z.object({
         'AD_COMPLETED',
         'AD_SKIPPED',
         'AD_ERROR',
-    ]),
+    ])),
     playbackTimeSeconds: zod_1.z.number().nonnegative().optional(),
     errorCode: zod_1.z.string().max(64).optional(),
     // Optional client binding context assertions (verified strictly against signed token)
@@ -298,12 +341,16 @@ function createAdEventRouter(authenticateMiddleware, options = {}) {
     });
     const secret = options.secret || (0, ads_1.resolveAdsTrackingSecret)();
     const dbClient = options.prismaClient || database_1.db;
-    router.post('/ad-event', async (req, res) => {
+    router.post(['/ad-event', '/event'], async (req, res) => {
         const clientIp = resolveClientIp(req);
-        if (isIpRateLimited(adEventRateLimitMap, clientIp, 300)) {
+        if (await checkIpRateLimit(options.redisClient, adEventRateLimitMap, 'ad-event', clientIp, 300)) {
             return res.status(429).json({
                 error: 'Too many ad telemetry requests. Please try again shortly.',
             });
+        }
+        if (!req.body?.token && req.body?.adToken && typeof req.body.adToken === 'string') {
+            req.body.token = req.body.adToken;
+            delete req.body.adToken;
         }
         // Legacy fallback check: if request lacks a token, invoke auth middleware and return 501
         if (!req.body?.token) {
@@ -480,6 +527,7 @@ const reconcileRequestSchema = zod_1.z.object({
 }).strict();
 function createRevenueReconciliationRouter(authenticateMiddleware, requireOwnerMiddleware, options = {}) {
     const router = (0, express_1.Router)();
+    const dbClient = options.prismaClient || database_1.db;
     router.post('/reconcile', authenticateMiddleware, requireOwnerMiddleware, async (req, res) => {
         if (!options.attributionService || !options.allocationPolicy) {
             return res.status(501).json({
@@ -551,6 +599,83 @@ function createRevenueReconciliationRouter(authenticateMiddleware, requireOwnerM
             return res.status(500).json({ error: 'Revenue reconciliation failed.' });
         }
     });
+    router.get('/reconcile/audit', authenticateMiddleware, requireOwnerMiddleware, async (req, res) => {
+        const reconciliationService = options.reconciliationService ?? new finance_1.FinancialReconciliationService();
+        const periodMonth = typeof req.query.periodMonth === 'string' && /^\d{4}-(0[1-9]|1[0-2])$/.test(req.query.periodMonth)
+            ? req.query.periodMonth
+            : undefined;
+        const channelId = typeof req.query.channelId === 'string' && req.query.channelId.trim()
+            ? req.query.channelId.trim()
+            : undefined;
+        const targetCurrency = typeof req.query.currency === 'string' && req.query.currency.trim()
+            ? req.query.currency.trim().toUpperCase()
+            : undefined;
+        const rawPage = typeof req.query.page === 'string' ? parseInt(req.query.page, 10) : undefined;
+        const rawLimit = typeof req.query.limit === 'string' ? parseInt(req.query.limit, 10) : undefined;
+        const page = rawPage && Number.isSafeInteger(rawPage) && rawPage > 0 ? rawPage : 1;
+        const limit = rawLimit && Number.isSafeInteger(rawLimit) && rawLimit > 0 ? Math.min(100, rawLimit) : 50;
+        try {
+            const report = await reconciliationService.auditReconciliation({
+                periodMonth,
+                channelId,
+                page,
+                limit,
+                targetCurrency,
+            });
+            return res.status(200).json(report);
+        }
+        catch (error) {
+            if (error instanceof currencies_1.InvalidCurrencyError) {
+                return res.status(error.statusCode).json({ error: error.message, code: error.code });
+            }
+            console.error('[RevenueReconciliationRouter] Audit failed:', error);
+            return res.status(500).json({ error: 'Financial reconciliation audit failed.' });
+        }
+    });
+    router.get('/reconciliations/:reconciliationId/history', authenticateMiddleware, requireOwnerMiddleware, async (req, res) => {
+        const reconciliationId = (req.params.reconciliationId || '').trim();
+        if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(reconciliationId)) {
+            return res.status(400).json({ error: 'Invalid reconciliationId UUID parameter.', code: 'INVALID_RECONCILIATION_ID' });
+        }
+        try {
+            const caps = await (0, schemaCapabilities_1.getFinancialSchemaCapabilities)(dbClient);
+            if (!caps.hasRevenueReconciliationEventTable || !dbClient.revenueReconciliationEvent) {
+                return res.status(200).json({
+                    reconciliationId,
+                    migrationApplied: false,
+                    events: [],
+                });
+            }
+            const events = await dbClient.revenueReconciliationEvent.findMany({
+                where: { reconciliationId },
+                orderBy: { createdAt: 'asc' },
+            });
+            return res.status(200).json({
+                reconciliationId,
+                migrationApplied: true,
+                events: events.map((ev) => ({
+                    id: ev.id,
+                    version: ev.version,
+                    eventType: ev.eventType,
+                    previousStatus: ev.previousStatus,
+                    newStatus: ev.newStatus,
+                    grossProviderRevenueCents: BigInt(ev.grossProviderRevenueCents ?? 0).toString(),
+                    platformShareCents: BigInt(ev.platformShareCents ?? 0).toString(),
+                    creatorPoolCents: BigInt(ev.creatorPoolCents ?? 0).toString(),
+                    currency: ev.currency,
+                    providerSettlementId: ev.providerSettlementId ?? null,
+                    supersedesReconciliationId: ev.supersedesReconciliationId ?? null,
+                    actorRole: ev.actorRole ?? null,
+                    reason: ev.reason ?? null,
+                    createdAt: ev.createdAt.toISOString(),
+                })),
+            });
+        }
+        catch (error) {
+            console.error('[RevenueReconciliationRouter] History lookup failed:', error);
+            return res.status(500).json({ error: 'Failed to retrieve reconciliation history.' });
+        }
+    });
     return router;
 }
 function createMonetizationRouter(options = {}) {
@@ -562,6 +687,7 @@ function createMonetizationRouter(options = {}) {
         engine: options.engine,
         prismaClient: options.prismaClient,
         secret: options.secret,
+        redisClient: options.redisClient,
     }));
     router.use(createAdEventRouter(authMiddleware, {
         nonceStore: options.nonceStore,
@@ -595,6 +721,15 @@ function createMonetizationRouter(options = {}) {
     router.use(createRevenueReconciliationRouter(authMiddleware, ownerMiddleware, {
         attributionService: options.attributionService,
         allocationPolicy: options.allocationPolicy,
+        reconciliationService: options.reconciliationService,
+        prismaClient: options.prismaClient,
+    }));
+    router.use('/provider-settlements', (0, settlements_route_1.createProviderSettlementsRouter)({
+        authenticateMiddleware: authMiddleware,
+        requireOwnerMiddleware: ownerMiddleware,
+        settlementService: options.settlementService,
+        reconciliationService: options.reconciliationService,
+        prismaClient: options.prismaClient,
     }));
     return router;
 }

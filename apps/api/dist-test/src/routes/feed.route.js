@@ -3,7 +3,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.feedRouter = void 0;
+exports.feedRouter = exports.TRENDING_WINDOW_MS = void 0;
 exports.rankTrendingVideos = rankTrendingVideos;
 exports.buildTrendingQuery = buildTrendingQuery;
 exports.createPublicVideosHandler = createPublicVideosHandler;
@@ -15,7 +15,10 @@ const databaseErrors_1 = require("../config/databaseErrors");
 const auth_1 = require("../middleware/auth");
 const publicContent_1 = require("../security/publicContent");
 const recommendation_service_1 = require("../services/recommendation.service");
-const TRENDING_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
+exports.TRENDING_WINDOW_MS = {
+    day: 24 * 60 * 60 * 1000,
+    week: 7 * 24 * 60 * 60 * 1000,
+};
 const TRENDING_WEIGHTS = { view: 1, like: 3, comment: 4 };
 function rankTrendingVideos(videos) {
     const score = (video) => (video._count.viewEvents * TRENDING_WEIGHTS.view
@@ -25,7 +28,9 @@ function rankTrendingVideos(videos) {
         || (right.publishedAt ?? right.createdAt).getTime() - (left.publishedAt ?? left.createdAt).getTime()
         || left.id.localeCompare(right.id)));
 }
-function buildTrendingQuery({ windowStart, take, skip }) {
+function buildTrendingQuery({ windowStart, baselineStart, endExclusive, category, take, skip }) {
+    const priorWindowStart = baselineStart ?? new Date(windowStart.getTime() - 7 * 24 * 60 * 60 * 1000);
+    const currentEndExclusive = endExclusive ?? new Date();
     return database_1.Prisma.sql `
     WITH eligible_videos AS (
       SELECT
@@ -37,6 +42,7 @@ function buildTrendingQuery({ windowStart, take, skip }) {
         video."viewsCount",
         video."createdAt",
         video."publishedAt",
+        video."category",
         jsonb_build_object(
           'name', channel."name",
           'handle', channel."handle",
@@ -51,19 +57,24 @@ function buildTrendingQuery({ windowStart, take, skip }) {
         AND video."copyrightReviewStatus" <> 'BLOCKED'
         AND creator."status" NOT IN ('RESTRICTED', 'SUSPENDED')
         AND video."isShort" = FALSE
+        ${category ? database_1.Prisma.sql `AND video."category" = ${category}` : database_1.Prisma.empty}
     ),
     recent_valid_views AS (
       SELECT view_event."videoId", COUNT(*)::INTEGER AS "activityCount"
       FROM "VideoViewEvent" AS view_event
       INNER JOIN eligible_videos AS video ON video."id" = view_event."videoId"
-      WHERE view_event."isValidView" = TRUE AND view_event."createdAt" >= ${windowStart}
+      WHERE view_event."isValidView" = TRUE
+        AND view_event."createdAt" >= ${windowStart}
+        AND view_event."createdAt" < ${currentEndExclusive}
       GROUP BY view_event."videoId"
     ),
     recent_likes AS (
       SELECT video_like."videoId", COUNT(*)::INTEGER AS "activityCount"
       FROM "VideoLike" AS video_like
       INNER JOIN eligible_videos AS video ON video."id" = video_like."videoId"
-      WHERE video_like."isDislike" = FALSE AND video_like."createdAt" >= ${windowStart}
+      WHERE video_like."isDislike" = FALSE
+        AND video_like."createdAt" >= ${windowStart}
+        AND video_like."createdAt" < ${currentEndExclusive}
       GROUP BY video_like."videoId"
     ),
     recent_comments AS (
@@ -71,6 +82,33 @@ function buildTrendingQuery({ windowStart, take, skip }) {
       FROM "Comment" AS video_comment
       INNER JOIN eligible_videos AS video ON video."id" = video_comment."videoId"
       WHERE video_comment."createdAt" >= ${windowStart}
+        AND video_comment."createdAt" < ${currentEndExclusive}
+      GROUP BY video_comment."videoId"
+    ),
+    prior_valid_views AS (
+      SELECT view_event."videoId", COUNT(*)::INTEGER AS "activityCount"
+      FROM "VideoViewEvent" AS view_event
+      INNER JOIN eligible_videos AS video ON video."id" = view_event."videoId"
+      WHERE view_event."isValidView" = TRUE
+        AND view_event."createdAt" >= ${priorWindowStart}
+        AND view_event."createdAt" < ${windowStart}
+      GROUP BY view_event."videoId"
+    ),
+    prior_likes AS (
+      SELECT video_like."videoId", COUNT(*)::INTEGER AS "activityCount"
+      FROM "VideoLike" AS video_like
+      INNER JOIN eligible_videos AS video ON video."id" = video_like."videoId"
+      WHERE video_like."isDislike" = FALSE
+        AND video_like."createdAt" >= ${priorWindowStart}
+        AND video_like."createdAt" < ${windowStart}
+      GROUP BY video_like."videoId"
+    ),
+    prior_comments AS (
+      SELECT video_comment."videoId", COUNT(*)::INTEGER AS "activityCount"
+      FROM "Comment" AS video_comment
+      INNER JOIN eligible_videos AS video ON video."id" = video_comment."videoId"
+      WHERE video_comment."createdAt" >= ${priorWindowStart}
+        AND video_comment."createdAt" < ${windowStart}
       GROUP BY video_comment."videoId"
     )
     SELECT video.*
@@ -78,13 +116,39 @@ function buildTrendingQuery({ windowStart, take, skip }) {
     LEFT JOIN recent_valid_views AS views ON views."videoId" = video."id"
     LEFT JOIN recent_likes AS likes ON likes."videoId" = video."id"
     LEFT JOIN recent_comments AS comments ON comments."videoId" = video."id"
+    LEFT JOIN prior_valid_views AS prior_views ON prior_views."videoId" = video."id"
+    LEFT JOIN prior_likes AS prior_likes ON prior_likes."videoId" = video."id"
+    LEFT JOIN prior_comments AS prior_comments ON prior_comments."videoId" = video."id"
     WHERE COALESCE(views."activityCount", 0) > 0
       OR COALESCE(likes."activityCount", 0) > 0
       OR COALESCE(comments."activityCount", 0) > 0
     ORDER BY (
-      COALESCE(views."activityCount", 0) * ${TRENDING_WEIGHTS.view}
-      + COALESCE(likes."activityCount", 0) * ${TRENDING_WEIGHTS.like}
-      + COALESCE(comments."activityCount", 0) * ${TRENDING_WEIGHTS.comment}
+      (
+        COALESCE(views."activityCount", 0) * ${TRENDING_WEIGHTS.view}
+        + COALESCE(likes."activityCount", 0) * ${TRENDING_WEIGHTS.like}
+        + COALESCE(comments."activityCount", 0) * ${TRENDING_WEIGHTS.comment}
+      )
+      * (1.0 + LN(
+        1.0 + GREATEST(
+          0,
+          (
+            COALESCE(views."activityCount", 0) * ${TRENDING_WEIGHTS.view}
+            + COALESCE(likes."activityCount", 0) * ${TRENDING_WEIGHTS.like}
+            + COALESCE(comments."activityCount", 0) * ${TRENDING_WEIGHTS.comment}
+          )
+          - (
+            COALESCE(prior_views."activityCount", 0) * ${TRENDING_WEIGHTS.view}
+            + COALESCE(prior_likes."activityCount", 0) * ${TRENDING_WEIGHTS.like}
+            + COALESCE(prior_comments."activityCount", 0) * ${TRENDING_WEIGHTS.comment}
+          )
+        )::DOUBLE PRECISION
+        / (
+          10.0
+          + COALESCE(prior_views."activityCount", 0) * ${TRENDING_WEIGHTS.view}
+          + COALESCE(prior_likes."activityCount", 0) * ${TRENDING_WEIGHTS.like}
+          + COALESCE(prior_comments."activityCount", 0) * ${TRENDING_WEIGHTS.comment}
+        )
+      ))
     ) DESC,
       COALESCE(video."publishedAt", video."createdAt") DESC,
       video."id" ASC
@@ -102,6 +166,10 @@ const pageQuerySchema = zod_1.z.object({
 const searchQuerySchema = pageQuerySchema.extend({
     q: zod_1.z.string().trim().min(1).max(100),
 });
+const trendingQuerySchema = pageQuerySchema.extend({
+    window: zod_1.z.enum(['24h', '7d']).default('7d'),
+    category: zod_1.z.string().trim().min(1).max(40).optional(),
+});
 function parsePageQuery(req, res) {
     const parsed = pageQuerySchema.safeParse(req.query);
     if (!parsed.success) {
@@ -112,15 +180,17 @@ function parsePageQuery(req, res) {
 }
 function createPublicVideosHandler(findVideos) {
     return async (req, res) => {
+        const pagination = parsePageQuery(req, res);
+        if (!pagination)
+            return;
+        const { page, limit } = pagination;
+        const skip = (page - 1) * limit;
         try {
-            const page = parseInt(req.query.page) || 1;
-            const limit = parseInt(req.query.limit) || 12;
-            const skip = (page - 1) * limit;
             const videos = await findVideos({
                 where: publicContent_1.publicDiscoveryVideoWhere,
                 skip,
                 take: limit,
-                orderBy: { createdAt: 'desc' },
+                orderBy: [{ publishedAt: 'desc' }, { createdAt: 'desc' }, { id: 'asc' }],
                 select: publicContent_1.publicVideoSelect,
             });
             res.status(200).json(videos);
@@ -206,14 +276,26 @@ function createFeedRouter(findVideos = (query) => database_1.db.video.findMany(q
         }
     });
     feedRouter.get('/trending', async (req, res) => {
-        const pagination = parsePageQuery(req, res);
-        if (!pagination)
+        const parsed = trendingQuerySchema.safeParse(req.query);
+        if (!parsed.success) {
+            res.status(400).json({ error: 'Invalid trending window, category, or pagination parameters.' });
             return;
-        const { page, limit } = pagination;
+        }
+        const { page, limit, window, category } = parsed.data;
         try {
-            const windowStart = new Date(Date.now() - TRENDING_WINDOW_MS);
+            const now = new Date();
+            const windowMs = window === '24h' ? exports.TRENDING_WINDOW_MS.day : exports.TRENDING_WINDOW_MS.week;
+            const windowStart = new Date(now.getTime() - windowMs);
+            const baselineStart = new Date(windowStart.getTime() - windowMs);
             const skip = (page - 1) * limit;
-            const rankedVideos = await findRankedVideos({ windowStart, take: limit + 1, skip });
+            const rankedVideos = await findRankedVideos({
+                windowStart,
+                baselineStart,
+                endExclusive: now,
+                category,
+                take: limit + 1,
+                skip,
+            });
             const hasMore = rankedVideos.length > limit;
             const videos = rankedVideos.slice(0, limit);
             res.status(200).json({
@@ -242,7 +324,19 @@ function createFeedRouter(findVideos = (query) => database_1.db.video.findMany(q
                 skip,
                 take: limit + 1,
                 orderBy: [{ publishedAt: 'desc' }, { createdAt: 'desc' }, { id: 'asc' }],
-                select: publicContent_1.publicVideoSelect,
+                select: {
+                    ...publicContent_1.publicVideoSelect,
+                    variants: {
+                        orderBy: { bitrate: 'asc' },
+                        select: {
+                            id: true,
+                            videoId: true,
+                            resolution: true,
+                            bitrate: true,
+                            playlistUrl: true,
+                        },
+                    },
+                },
             });
             res.status(200).json({
                 videos: matches.slice(0, limit),

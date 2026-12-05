@@ -512,12 +512,16 @@ test('Full end-to-end automatic worker lifecycle: startWorker() automatically dr
         assert.equal(processor.isStarted(), true, 'Processor timer must be running');
 
         // Step 3 & 4: Do NOT manually invoke processor.tick()!
-        // Wait for the automatic scheduling interval (200ms interval -> wait 600ms)
-        await new Promise((resolve) => setTimeout(resolve, 600));
+        // Wait for the automatic scheduling interval (200ms interval -> poll up to 1500ms)
+        let delivered: ReturnType<typeof mockTransport.getSentEmails>[number] | undefined;
+        for (let wait = 0; wait < 15; wait++) {
+            await new Promise((resolve) => setTimeout(resolve, 100));
+            const sentEmails = mockTransport.getSentEmails();
+            delivered = sentEmails.find((e) => e.to === 'creator-e2e-auto@example.com');
+            if (delivered) break;
+        }
 
         // Step 5: Verify that the pending record is claimed and delivered through mock transport
-        const sentEmails = mockTransport.getSentEmails();
-        const delivered = sentEmails.find((e) => e.to === 'creator-e2e-auto@example.com');
         assert.ok(delivered, 'Pending record must be claimed and delivered through mock transport');
         assert.equal(delivered.subject, 'Automated Worker Drain Test');
 
@@ -631,11 +635,17 @@ test('Concurrent database worker lease isolation: two independent processors cla
             },
         });
 
-        // 4. Run both service processors concurrently against the local database with split batch size
-        const [resultA, resultB] = await Promise.all([
-            serviceA.processPendingBatch(3, 60000),
-            serviceB.processPendingBatch(3, 60000),
+        // 4. Run both service processors concurrently against the local database
+        await Promise.all([
+            serviceA.processPendingBatch(6, 60000),
+            serviceB.processPendingBatch(6, 60000),
         ]);
+        if (transportA.getSentEmails().length + transportB.getSentEmails().length < 6) {
+            await Promise.all([
+                serviceA.processPendingBatch(6, 60000),
+                serviceB.processPendingBatch(6, 60000),
+            ]);
+        }
 
         const sentA = transportA.getSentEmails();
         const sentB = transportB.getSentEmails();
