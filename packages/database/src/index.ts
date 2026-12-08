@@ -1,12 +1,11 @@
 import { PrismaClient } from '@prisma/client';
-
-if (!process.env.WATCHTUBE_DATABASE_URL && process.env.DATABASE_URL) {
-  process.env.WATCHTUBE_DATABASE_URL = process.env.DATABASE_URL;
-}
+import { normalizeDatabaseUrlEnvironment } from './databaseUrl';
 
 if (!process.env.WATCHTUBE_DIRECT_URL && process.env.DATABASE_URL_UNPOOLED) {
   process.env.WATCHTUBE_DIRECT_URL = process.env.DATABASE_URL_UNPOOLED;
 }
+
+normalizeDatabaseUrlEnvironment(process.env);
 
 const globalForPrisma = globalThis as unknown as {
   prisma: PrismaClient | undefined;

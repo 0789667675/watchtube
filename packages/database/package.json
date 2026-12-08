@@ -11,7 +11,7 @@
     "db:status": "node scripts/prisma-local.cjs migrate status",
     "build": "tsc",
     "clean": "rm -rf dist",
-    "test": "node --test tests/prisma-local-guard.test.cjs"
+    "test": "pnpm run build && node --test tests/prisma-local-guard.test.cjs tests/database-url.test.cjs"
   },
   "dependencies": {
     "@prisma/client": "^5.22.0"
