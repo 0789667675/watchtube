@@ -4,19 +4,24 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from 'react';
 import { AppState } from 'react-native';
 import {
-  apiGet,
   apiPost,
   getApiErrorMessage,
   getSessionCheckFailure,
   isUnauthorizedError,
+  subscribeToUnauthorized,
 } from '@/api/client';
-import { assertAuthSuccess, parseSession, type MobileUserSession } from '@/api/contracts';
-import { shouldRefreshSessionOnForeground } from '@/auth/sessionLifecycle';
+import { parseSession, type MobileUserSession } from '@/api/contracts';
+import { mobileAuthApi } from '@/auth/mobileAuthApi';
+import {
+  shouldClearLocalSessionAfterLogout,
+  shouldRefreshSessionOnForeground,
+} from '@/auth/sessionLifecycle';
 
 interface AuthContextValue {
   user: MobileUserSession | null;
@@ -25,6 +30,7 @@ interface AuthContextValue {
   refreshSession: () => Promise<void>;
   signIn: (email: string, password: string) => Promise<void>;
   register: (email: string, password: string) => Promise<void>;
+  requestEmailVerification: () => Promise<{ alreadyVerified: boolean; message?: string }>;
   createChannel: (input: { name: string; handle: string; description?: string }) => Promise<void>;
   signOut: () => Promise<void>;
 }
@@ -35,39 +41,54 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<MobileUserSession | null>(null);
   const [isCheckingSession, setIsCheckingSession] = useState(true);
   const [sessionError, setSessionError] = useState<string | null>(null);
+  const sessionVersion = useRef(0);
+
+  const invalidateSession = useCallback(() => {
+    sessionVersion.current += 1;
+    setUser(null);
+    setSessionError(null);
+    setIsCheckingSession(false);
+  }, []);
+
+  useEffect(() => subscribeToUnauthorized(invalidateSession), [invalidateSession]);
 
   const refreshSession = useCallback(async () => {
+    const request = ++sessionVersion.current;
     setIsCheckingSession(true);
     setSessionError(null);
     try {
-      setUser(parseSession(await apiGet<unknown>('/auth/me')));
+      const session = parseSession(await mobileAuthApi.currentUser());
+      if (request === sessionVersion.current) setUser(session);
     } catch (error) {
-      const failure = getSessionCheckFailure(error);
-      if (failure.clearSession) setUser(null);
-      setSessionError(failure.message);
+      if (request === sessionVersion.current) {
+        const failure = getSessionCheckFailure(error);
+        if (failure.clearSession) setUser(null);
+        setSessionError(failure.message);
+      }
     } finally {
-      setIsCheckingSession(false);
+      if (request === sessionVersion.current) setIsCheckingSession(false);
     }
   }, []);
 
   useEffect(() => {
     let active = true;
-    apiGet<unknown>('/auth/me')
+    const request = ++sessionVersion.current;
+    mobileAuthApi.currentUser()
       .then((session) => {
-        if (active) {
+        if (active && request === sessionVersion.current) {
           setUser(parseSession(session));
           setSessionError(null);
         }
       })
       .catch((error: unknown) => {
-        if (active) {
+        if (active && request === sessionVersion.current) {
           const failure = getSessionCheckFailure(error);
           if (failure.clearSession) setUser(null);
           setSessionError(failure.message);
         }
       })
       .finally(() => {
-        if (active) setIsCheckingSession(false);
+        if (active && request === sessionVersion.current) setIsCheckingSession(false);
       });
 
     return () => {
@@ -88,18 +109,19 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [refreshSession]);
 
   const signIn = useCallback(async (email: string, password: string) => {
+    const request = ++sessionVersion.current;
     setSessionError(null);
     let loginAccepted = false;
     try {
-      assertAuthSuccess(await apiPost<unknown>('/auth/login', { email, password }), 'sign-in');
+      await mobileAuthApi.signIn(email, password);
       loginAccepted = true;
-      const session = parseSession(await apiGet<unknown>('/auth/me'));
+      const session = parseSession(await mobileAuthApi.currentUser());
       if (!session) {
         throw new Error('The API did not establish a session after sign-in.');
       }
-      setUser(session);
+      if (request === sessionVersion.current) setUser(session);
     } catch (error) {
-      setUser(null);
+      if (request === sessionVersion.current) setUser(null);
       const message = loginAccepted && isUnauthorizedError(error)
         ? 'Sign-in completed, but the native API session cookie was not accepted. Check the API host and cookie support, then retry.'
         : getApiErrorMessage(error, 'Sign-in failed. Please try again.');
@@ -110,8 +132,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const register = useCallback(async (email: string, password: string) => {
     setSessionError(null);
     try {
-      const regResult = await apiPost<unknown>('/auth/register', { email, password });
-      assertAuthSuccess(regResult, 'register');
+      await mobileAuthApi.register(email, password);
     } catch (error) {
       throw new Error(
         getApiErrorMessage(error, 'Registration failed. Please check your details and try again.'),
@@ -120,12 +141,23 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     await signIn(email, password);
   }, [signIn]);
 
+  const requestEmailVerification = useCallback(async () => {
+    setSessionError(null);
+    try {
+      return await mobileAuthApi.requestEmailVerification();
+    } catch (error) {
+      throw new Error(getApiErrorMessage(error, 'Email verification could not be requested.'));
+    }
+  }, []);
+
   const createChannel = useCallback(async (input: { name: string; handle: string; description?: string }) => {
+    const request = sessionVersion.current;
     setSessionError(null);
     try {
       await apiPost<unknown>('/channels', input);
-      const session = parseSession(await apiGet<unknown>('/auth/me'));
-      if (session) setUser(session);
+      if (request !== sessionVersion.current) return;
+      const session = parseSession(await mobileAuthApi.currentUser());
+      if (session && request === sessionVersion.current) setUser(session);
     } catch (error) {
       throw new Error(getApiErrorMessage(error, 'Channel creation failed. Please try again.'));
     }
@@ -134,12 +166,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const signOut = useCallback(async () => {
     setSessionError(null);
     try {
-      assertAuthSuccess(await apiPost<unknown>('/auth/logout'), 'sign-out');
-      setUser(null);
+      await mobileAuthApi.signOut();
+      invalidateSession();
     } catch (error) {
+      if (shouldClearLocalSessionAfterLogout(error)) invalidateSession();
       throw new Error(getApiErrorMessage(error, 'Sign-out failed. Please retry.'));
     }
-  }, []);
+  }, [invalidateSession]);
 
   const value = useMemo(() => ({
     user,
@@ -148,9 +181,20 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     refreshSession,
     signIn,
     register,
+    requestEmailVerification,
     createChannel,
     signOut,
-  }), [user, isCheckingSession, sessionError, refreshSession, signIn, register, createChannel, signOut]);
+  }), [
+    user,
+    isCheckingSession,
+    sessionError,
+    refreshSession,
+    signIn,
+    register,
+    requestEmailVerification,
+    createChannel,
+    signOut,
+  ]);
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 }

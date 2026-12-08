@@ -59,7 +59,7 @@ interface CaseDetail extends SupportCase {
 interface AdminPartner {
   positionNumber: number;
   userId: string | null;
-  user?: { id: string; email: string } | null;
+  assignment: string | null;
 }
 
 const CATEGORIES = [
@@ -135,13 +135,13 @@ export const SupportCaseManager: React.FC = () => {
 
         const [casesRes, posRes] = await Promise.all([
           apiClient.get<{ cases: SupportCase[]; total: number }>(`/api/v1/admin/cases?${params.toString()}`),
-          apiClient.get<AdminPartner[]>('/api/v1/admin/management/positions'),
+          apiClient.get<AdminPartner[]>('/api/v1/admin/management/directory'),
         ]);
 
         if (isCurrent) {
           setCases(casesRes.data.cases);
           setTotalCount(casesRes.data.total);
-          setAdminPartners(posRes.data.filter((p) => p.userId && p.user));
+          setAdminPartners(posRes.data.filter((p) => p.userId));
         }
       } catch (err: any) {
         if (isCurrent) {
@@ -557,7 +557,7 @@ export const SupportCaseManager: React.FC = () => {
                       <option value="">Unassigned</option>
                       {adminPartners.map((partner) => (
                         <option key={partner.userId} value={partner.userId!}>
-                          Admin #{partner.positionNumber} ({partner.user?.email})
+                          Admin #{partner.positionNumber} ({partner.assignment || 'No assignment recorded'})
                         </option>
                       ))}
                     </select>

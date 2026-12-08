@@ -54,11 +54,11 @@ export function ErrorState({ message, onRetry }: { message: string; onRetry?: ()
   );
 }
 
-export function EmptyState({ title, message }: { title: string; message: string }) {
+export function EmptyState({ title, message }: { title: string; message?: string }) {
   return (
     <div className="mx-auto max-w-xl py-20 text-center">
       <h2 className="font-semibold">{title}</h2>
-      <p className="mt-2 text-sm text-text-muted">{message}</p>
+      {message ? <p className="mt-2 text-sm text-text-muted">{message}</p> : null}
     </div>
   );
 }

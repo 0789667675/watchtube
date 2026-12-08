@@ -29,6 +29,7 @@ export default function AccountScreen() {
     refreshSession,
     signIn,
     register,
+    requestEmailVerification,
     createChannel,
     signOut,
   } = useAuthSession();
@@ -47,6 +48,9 @@ export default function AccountScreen() {
   const [channelError, setChannelError] = useState<string | null>(null);
   const [isCreatingChannel, setIsCreatingChannel] = useState(false);
   const [isSigningOut, setIsSigningOut] = useState(false);
+  const [verificationMessage, setVerificationMessage] = useState<string | null>(null);
+  const [verificationError, setVerificationError] = useState<string | null>(null);
+  const [isRequestingVerification, setIsRequestingVerification] = useState(false);
   const [avatarFailed, setAvatarFailed] = useState(false);
 
   const passwordInputRef = useRef<ComponentRef<typeof TextInput>>(null);
@@ -133,6 +137,22 @@ export default function AccountScreen() {
     }
   };
 
+  const requestVerification = async () => {
+    setVerificationMessage(null);
+    setVerificationError(null);
+    setIsRequestingVerification(true);
+    try {
+      const response = await requestEmailVerification();
+      setVerificationMessage(response.alreadyVerified
+        ? 'This email is already verified.'
+        : response.message ?? 'If available, verification instructions may be sent.');
+    } catch (err: unknown) {
+      setVerificationError(err instanceof Error ? err.message : 'Email verification could not be requested.');
+    } finally {
+      setIsRequestingVerification(false);
+    }
+  };
+
   const channels = user?.channels ?? [];
   const primaryChannel = channels[0];
 
@@ -173,6 +193,14 @@ export default function AccountScreen() {
                     ) : null}
                   </View>
                   <Text style={styles.email}>{user.email}</Text>
+                  <ActionButton
+                    title={isRequestingVerification ? 'Requesting…' : 'Request verification email'}
+                    onPress={() => void requestVerification()}
+                    disabled={isRequestingVerification}
+                    secondary
+                  />
+                  {verificationError ? <Text accessibilityRole="alert" style={styles.error}>{verificationError}</Text> : null}
+                  {verificationMessage ? <Text accessibilityRole="status" style={styles.mutedText}>{verificationMessage}</Text> : null}
                   {formError ? <Text style={styles.error}>{formError}</Text> : null}
                   <ActionButton
                     title={isSigningOut ? 'Signing out…' : 'Sign out'}
@@ -384,6 +412,13 @@ export default function AccountScreen() {
                   onPress={() => void submitAuth()}
                   disabled={isSubmitting}
                 />
+                {authTab === 'signin' ? (
+                  <ActionButton
+                    title="Forgot password?"
+                    onPress={() => router.push('/auth/reset-password')}
+                    secondary
+                  />
+                ) : null}
                 {formError ? <Text style={styles.error}>{formError}</Text> : null}
                 {sessionError ? (
                   <ErrorState message={sessionError} onRetry={() => void refreshSession()} />
@@ -423,7 +458,7 @@ const styles = StyleSheet.create({
   channelRow: { flexDirection: 'row', alignItems: 'center', gap: 12, paddingVertical: 4 },
   avatar: { width: 44, height: 44, borderRadius: 22, backgroundColor: colors.accent, alignItems: 'center', justifyContent: 'center' },
   avatarImage: { width: 44, height: 44, borderRadius: 22, backgroundColor: colors.surfaceRaised },
-  avatarLetter: { color: '#fff', fontSize: 18, fontWeight: '800' },
+  avatarLetter: { color: colors.onAccent, fontSize: 18, fontWeight: '800' },
   channelMeta: { flex: 1 },
   channelName: { color: colors.text, fontSize: 15, fontWeight: '700' },
   channelHandle: { color: colors.muted, fontSize: 13, marginTop: 2 },

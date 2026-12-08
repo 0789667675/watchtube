@@ -14,6 +14,7 @@ import {
   publishVerifiedChannelImage,
 } from './services/storage.service';
 import { authRouter } from './routes/auth.route';
+import { founderRouter } from './routes/founder.route';
 import { interactionRouter } from './routes/interaction.route';
 import { analyticsRouter } from './routes/analytics.route';
 import { feedRouter } from './routes/feed.route';
@@ -105,6 +106,9 @@ const verifyDatabaseRuntimeAccess = async (): Promise<void> => {
   await Promise.all([
     prisma.video.findFirst({ select: { id: true } }),
     prisma.user.findFirst({ select: { id: true } }),
+    prisma.authSession.findFirst({ select: { id: true } }),
+    prisma.passwordResetToken.findFirst({ select: { id: true } }),
+    prisma.emailVerificationToken.findFirst({ select: { id: true } }),
     prisma.adminPosition.findFirst({ select: { positionNumber: true } }),
     prisma.adminInvitation.findFirst({ select: { id: true } }),
     prisma.moderatorProfile.findFirst({ select: { id: true } }),
@@ -616,6 +620,7 @@ const runtimePaymentsRouter = createPaymentsRouter();
 app.use('/api/v1/wallet', walletRouter);
 app.use('/api/v1/payments', runtimePaymentsRouter);
 app.use('/api/v1', trustRouter);
+app.use('/api/v1/founder', founderRouter);
 app.use('/api/v1/admin/invitations', invitationPublicRouter);
 app.use('/api/v1/admin/moderator-invitations', moderatorInvitationPublicRouter);
 app.use('/api/v1/admin', adminRouter);

@@ -14,6 +14,8 @@ import { EscrowLifecycleService } from '../services/finance';
 import { getFinancialSchemaCapabilities } from '../services/finance/schemaCapabilities';
 import { createWtppApplicationsRouter } from './wtpp-applications.route';
 import { createWtppReviewRouter } from './wtpp-review.route';
+import { createWtppOversightRouter } from './wtpp-oversight.route';
+import { reviewWtppApplication } from '../services/wtppReview.service';
 import {
   createShortsMonetizationAdminRouter,
   type ShortsMonetizationRateChangeRecord,
@@ -243,76 +245,10 @@ adminRouter.use('/wtpp/applications', requirePermission('content.review'), creat
   },
 }));
 
+adminRouter.use('/wtpp/oversight', requireSuperAdmin, createWtppOversightRouter());
+
 adminRouter.use('/wtpp/applications', requirePermission('content.review'), createWtppReviewRouter({
-  async reviewPendingApplication({ applicationId, status, reviewerNotes, reviewerId, reviewerRole, req }) {
-    const outcome = await prisma.$transaction(async (transaction) => {
-      const reviewedAt = new Date();
-      const updated = await transaction.wtppApplication.updateMany({
-        where: { id: applicationId, status: 'PENDING' },
-        data: { status, reviewerNotes, reviewedAt },
-      });
-      if (updated.count !== 1) return null;
-
-      const application = await transaction.wtppApplication.findUnique({
-        where: { id: applicationId },
-        select: {
-          id: true,
-          channelId: true,
-          reviewerNotes: true,
-          reviewedAt: true,
-          channel: { select: { userId: true, name: true } },
-        },
-      });
-      if (!application) return null;
-
-      await transaction.channel.update({
-        where: { id: application.channelId },
-        data: { isMonetized: status === 'APPROVED' },
-      });
-      return {
-        id: application.id,
-        status,
-        reviewerNotes: application.reviewerNotes,
-        reviewedAt: application.reviewedAt,
-        channelId: application.channelId,
-        channelName: application.channel?.name,
-        creatorUserId: application.channel?.userId,
-      };
-    });
-
-    if (outcome && outcome.creatorUserId) {
-      void emitPlatformEvent({
-        eventId: crypto.randomUUID(),
-        eventType: status === 'APPROVED' ? 'WTPP_APPLICATION_APPROVED' : 'WTPP_APPLICATION_REJECTED',
-        userId: outcome.creatorUserId,
-        channelId: outcome.channelId,
-        channelName: outcome.channelName || 'Your Channel',
-        applicationId: outcome.id,
-        reviewerNotes: outcome.reviewerNotes,
-        timestamp: new Date(),
-      });
-    }
-
-    if (outcome && reviewerId) {
-      await recordAuditEvent({
-        actorId: reviewerId,
-        actorRole: reviewerRole || 'ADMIN',
-        action: status === 'APPROVED' ? 'WTPP_APPLICATION_APPROVED' : 'WTPP_APPLICATION_REJECTED',
-        targetResource: 'WTPP_APPLICATION',
-        targetId: outcome.id,
-        outcome: 'SUCCESS',
-        metadata: {
-          status,
-          reviewerNotes: outcome.reviewerNotes,
-          channelId: outcome.channelId,
-          channelName: outcome.channelName,
-        },
-        req,
-      });
-    }
-
-    return outcome;
-  },
+  reviewPendingApplication: reviewWtppApplication,
 }));
 
 adminRouter.get('/copyright/claims', requirePermission('content.review'), async (req: Request, res: Response) => {

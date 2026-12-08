@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { useAuth } from '../../auth/useAuth';
-import { Link, useNavigate } from 'react-router-dom';
+import { Link } from 'react-router-dom';
 import {
   LayoutDashboard,
   Server,
@@ -19,9 +19,12 @@ import {
   Shield,
   ArrowRight,
   ExternalLink,
+  KeyRound,
+  LogOut,
 } from 'lucide-react';
 import { ApertureLogo } from '../../components/brand/ApertureLogo';
 import { ThemeToggle } from '../../components/theme/ThemeToggle';
+import { ADMIN_ROUTES } from '../../config/adminRoutes';
 
 // Founder and operational administration sections.
 import { CeoCompanyDashboard } from './components/CeoCompanyDashboard';
@@ -37,6 +40,8 @@ import { ApprovalRequestsManager } from './components/ApprovalRequestsManager';
 import { AuditLogsViewer } from './components/AuditLogsViewer';
 import { UserManagementViewer } from './components/UserManagementViewer';
 import { ModeratorManagement } from './components/ModeratorManagement';
+import { WtppOversight } from './components/WtppOversight';
+import { FounderAccountSecurity } from './components/FounderAccountSecurity';
 
 type FounderTab =
   | 'EXECUTIVE_OVERVIEW' // Section 1
@@ -52,11 +57,16 @@ type FounderTab =
   | 'SECURITY_MONITORING' // Section 10
   | 'SYSTEM_HEALTH' // Section 11
   | 'ESCALATIONS_APPROVALS' // Section 12
-  | 'AUDIT_HISTORY'; // Section 13
+  | 'AUDIT_HISTORY' // Section 13
+  | 'WTP_OVERSIGHT' // Section 15
+  | 'ACCOUNT_SECURITY'; // Section 16
 
-export const FounderPortal: React.FC = () => {
+interface FounderPortalProps {
+  onLogout?: () => void | Promise<void>;
+}
+
+export const FounderPortal: React.FC<FounderPortalProps> = ({ onLogout }) => {
   const { state } = useAuth();
-  const navigate = useNavigate();
   const user = state.status === 'authenticated' ? state.user : null;
   const isSuperAdmin = user?.role === 'SUPER_ADMIN';
 
@@ -76,12 +86,12 @@ export const FounderPortal: React.FC = () => {
             Partner Administrators should access the dedicated Partner Operations Portal.
           </p>
           <div className="pt-2">
-            <button
-              onClick={() => navigate('/b4D8nK1vF7jQ2xM6cR9tW3pL', { replace: true })}
+            <Link
+              to={ADMIN_ROUTES.PARTNER_ADMIN_PORTAL}
               className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium rounded-control bg-brand-primary text-white hover:opacity-90 transition-opacity"
             >
               Go to Partner Admin Portal <ArrowRight className="w-4 h-4" />
-            </button>
+            </Link>
           </div>
         </div>
       </div>
@@ -101,7 +111,9 @@ export const FounderPortal: React.FC = () => {
       <header className="border-b border-border-light dark:border-border-dark bg-surface-raised px-6 py-4 sticky top-0 z-30">
         <div className="max-w-7xl mx-auto flex flex-col md:flex-row md:items-center justify-between gap-4">
           <div className="flex items-center gap-3">
-            <ApertureLogo className="w-7 h-7 text-brand-primary" />
+            <Link to="/" aria-label="WatchTube home" className="shrink-0">
+              <ApertureLogo className="w-7 h-7 text-brand-primary" />
+            </Link>
             <div>
               <div className="flex items-center gap-2">
                 <h1 className="text-base font-bold tracking-tight text-text-primary">
@@ -117,14 +129,27 @@ export const FounderPortal: React.FC = () => {
             </div>
           </div>
 
-          <div className="flex items-center gap-3">
+          <div className="flex flex-wrap items-center gap-3">
+            <div className="hidden text-right sm:block">
+              <div className="text-xs font-semibold text-text-primary">{user?.email}</div>
+              <div className="text-[10px] text-text-muted">Founder session</div>
+            </div>
             <Link
-              to="/b4D8nK1vF7jQ2xM6cR9tW3pL"
+              to={ADMIN_ROUTES.PARTNER_ADMIN_PORTAL}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-control border border-border-light dark:border-border-dark bg-surface-subtle hover:bg-surface-raised text-text-secondary transition-colors"
             >
               <ExternalLink className="w-3.5 h-3.5" /> Partner Operations View
             </Link>
             <ThemeToggle />
+            {onLogout && (
+              <button
+                type="button"
+                onClick={() => void onLogout()}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-control border border-red-500/30 bg-red-500/10 text-red-600 dark:text-red-300 hover:bg-red-500/20 transition-colors"
+              >
+                <LogOut className="w-3.5 h-3.5" /> Sign out
+              </button>
+            )}
           </div>
         </div>
       </header>
@@ -135,51 +160,57 @@ export const FounderPortal: React.FC = () => {
         <div className="rounded-card border border-border-light dark:border-border-dark bg-surface-raised p-2 shadow-sm overflow-x-auto">
           <div className="flex items-center gap-1.5 min-w-max">
             {/* Core Operations */}
-            <button onClick={() => setActiveTab('EXECUTIVE_OVERVIEW')} className={tabClass('EXECUTIVE_OVERVIEW')}>
-              <LayoutDashboard className="w-3.5 h-3.5" /> 1. Executive Overview
+            <button type="button" aria-pressed={activeTab === 'EXECUTIVE_OVERVIEW'} onClick={() => setActiveTab('EXECUTIVE_OVERVIEW')} className={tabClass('EXECUTIVE_OVERVIEW')}>
+              <LayoutDashboard className="w-3.5 h-3.5" /> Executive Overview
             </button>
-            <button onClick={() => setActiveTab('PLATFORM_OPERATIONS')} className={tabClass('PLATFORM_OPERATIONS')}>
-              <Server className="w-3.5 h-3.5" /> 2. Platform Operations
+            <button type="button" aria-pressed={activeTab === 'PLATFORM_OPERATIONS'} onClick={() => setActiveTab('PLATFORM_OPERATIONS')} className={tabClass('PLATFORM_OPERATIONS')}>
+              <Server className="w-3.5 h-3.5" /> Platform Operations
             </button>
-            <button onClick={() => setActiveTab('CREATOR_SUPPORT_OVERSIGHT')} className={tabClass('CREATOR_SUPPORT_OVERSIGHT')}>
-              <LifeBuoy className="w-3.5 h-3.5" /> 3. Support Oversight
+            <button type="button" aria-pressed={activeTab === 'CREATOR_SUPPORT_OVERSIGHT'} onClick={() => setActiveTab('CREATOR_SUPPORT_OVERSIGHT')} className={tabClass('CREATOR_SUPPORT_OVERSIGHT')}>
+              <LifeBuoy className="w-3.5 h-3.5" /> Support Oversight
             </button>
-            <button onClick={() => setActiveTab('STAFF_MANAGEMENT')} className={tabClass('STAFF_MANAGEMENT')}>
-              <UserCheck className="w-3.5 h-3.5" /> 4. Staff Management
+            <button type="button" aria-pressed={activeTab === 'STAFF_MANAGEMENT'} onClick={() => setActiveTab('STAFF_MANAGEMENT')} className={tabClass('STAFF_MANAGEMENT')}>
+              <UserCheck className="w-3.5 h-3.5" /> Staff Management
             </button>
-            <button onClick={() => setActiveTab('STAFF_WORKLOAD')} className={tabClass('STAFF_WORKLOAD')}>
-              <TrendingUp className="w-3.5 h-3.5" /> 5. Staff Workload
+            <button type="button" aria-pressed={activeTab === 'STAFF_WORKLOAD'} onClick={() => setActiveTab('STAFF_WORKLOAD')} className={tabClass('STAFF_WORKLOAD')}>
+              <TrendingUp className="w-3.5 h-3.5" /> Staff Workload
             </button>
 
             {/* Financial Sections (Founder Exclusive) */}
-            <button onClick={() => setActiveTab('FINANCIAL_OVERVIEW')} className={tabClass('FINANCIAL_OVERVIEW')}>
-              <DollarSign className="w-3.5 h-3.5 text-amber-400" /> 6. Financial Overview
+            <button type="button" aria-pressed={activeTab === 'FINANCIAL_OVERVIEW'} onClick={() => setActiveTab('FINANCIAL_OVERVIEW')} className={tabClass('FINANCIAL_OVERVIEW')}>
+              <DollarSign className="w-3.5 h-3.5 text-amber-400" /> Financial Overview
             </button>
-            <button onClick={() => setActiveTab('PROVIDER_SETTLEMENTS')} className={tabClass('PROVIDER_SETTLEMENTS')}>
-              <Layers className="w-3.5 h-3.5 text-amber-400" /> 7. Provider Settlements
+            <button type="button" aria-pressed={activeTab === 'PROVIDER_SETTLEMENTS'} onClick={() => setActiveTab('PROVIDER_SETTLEMENTS')} className={tabClass('PROVIDER_SETTLEMENTS')}>
+              <Layers className="w-3.5 h-3.5 text-amber-400" /> Provider Settlements
             </button>
-            <button onClick={() => setActiveTab('CREATOR_FINANCES')} className={tabClass('CREATOR_FINANCES')}>
-              <Wallet className="w-3.5 h-3.5 text-amber-400" /> 8. Creator Finances
+            <button type="button" aria-pressed={activeTab === 'CREATOR_FINANCES'} onClick={() => setActiveTab('CREATOR_FINANCES')} className={tabClass('CREATOR_FINANCES')}>
+              <Wallet className="w-3.5 h-3.5 text-amber-400" /> Creator Finances
             </button>
-            <button onClick={() => setActiveTab('PAYMENTS_WITHDRAWALS')} className={tabClass('PAYMENTS_WITHDRAWALS')}>
-              <CreditCard className="w-3.5 h-3.5 text-amber-400" /> 9. Payments &amp; Withdrawals
+            <button type="button" aria-pressed={activeTab === 'PAYMENTS_WITHDRAWALS'} onClick={() => setActiveTab('PAYMENTS_WITHDRAWALS')} className={tabClass('PAYMENTS_WITHDRAWALS')}>
+              <CreditCard className="w-3.5 h-3.5 text-amber-400" /> Payments &amp; Withdrawals
             </button>
 
             {/* Governance & Health */}
-            <button onClick={() => setActiveTab('SECURITY_MONITORING')} className={tabClass('SECURITY_MONITORING')}>
-              <ShieldCheck className="w-3.5 h-3.5" /> 10. Security Monitoring
+            <button type="button" aria-pressed={activeTab === 'SECURITY_MONITORING'} onClick={() => setActiveTab('SECURITY_MONITORING')} className={tabClass('SECURITY_MONITORING')}>
+              <ShieldCheck className="w-3.5 h-3.5" /> Security Monitoring
             </button>
-            <button onClick={() => setActiveTab('SYSTEM_HEALTH')} className={tabClass('SYSTEM_HEALTH')}>
-              <Activity className="w-3.5 h-3.5" /> 11. System Health
+            <button type="button" aria-pressed={activeTab === 'SYSTEM_HEALTH'} onClick={() => setActiveTab('SYSTEM_HEALTH')} className={tabClass('SYSTEM_HEALTH')}>
+              <Activity className="w-3.5 h-3.5" /> System Health
             </button>
-            <button onClick={() => setActiveTab('ESCALATIONS_APPROVALS')} className={tabClass('ESCALATIONS_APPROVALS')}>
-              <FileCheck2 className="w-3.5 h-3.5" /> 12. Escalations &amp; Approvals
+            <button type="button" aria-pressed={activeTab === 'ESCALATIONS_APPROVALS'} onClick={() => setActiveTab('ESCALATIONS_APPROVALS')} className={tabClass('ESCALATIONS_APPROVALS')}>
+              <FileCheck2 className="w-3.5 h-3.5" /> Escalations &amp; Approvals
             </button>
-            <button onClick={() => setActiveTab('AUDIT_HISTORY')} className={tabClass('AUDIT_HISTORY')}>
-              <ScrollText className="w-3.5 h-3.5" /> 13. Audit History
+            <button type="button" aria-pressed={activeTab === 'AUDIT_HISTORY'} onClick={() => setActiveTab('AUDIT_HISTORY')} className={tabClass('AUDIT_HISTORY')}>
+              <ScrollText className="w-3.5 h-3.5" /> Audit History
             </button>
-            <button onClick={() => setActiveTab('MODERATOR_MANAGEMENT')} className={tabClass('MODERATOR_MANAGEMENT')}>
-              <Shield className="w-3.5 h-3.5" /> 14. Moderator Management
+            <button type="button" aria-pressed={activeTab === 'MODERATOR_MANAGEMENT'} onClick={() => setActiveTab('MODERATOR_MANAGEMENT')} className={tabClass('MODERATOR_MANAGEMENT')}>
+              <Shield className="w-3.5 h-3.5" /> Moderator Management
+            </button>
+            <button type="button" aria-pressed={activeTab === 'WTP_OVERSIGHT'} onClick={() => setActiveTab('WTP_OVERSIGHT')} className={tabClass('WTP_OVERSIGHT')}>
+              <FileCheck2 className="w-3.5 h-3.5" /> WTP Oversight
+            </button>
+            <button type="button" aria-pressed={activeTab === 'ACCOUNT_SECURITY'} onClick={() => setActiveTab('ACCOUNT_SECURITY')} className={tabClass('ACCOUNT_SECURITY')}>
+              <KeyRound className="w-3.5 h-3.5" /> Account Security
             </button>
           </div>
         </div>
@@ -200,6 +231,10 @@ export const FounderPortal: React.FC = () => {
           {activeTab === 'SYSTEM_HEALTH' && <PlatformHealthCenter />}
           {activeTab === 'ESCALATIONS_APPROVALS' && <ApprovalRequestsManager />}
           {activeTab === 'AUDIT_HISTORY' && <AuditLogsViewer />}
+          {activeTab === 'WTP_OVERSIGHT' && <WtppOversight />}
+          {activeTab === 'ACCOUNT_SECURITY' && (
+            <FounderAccountSecurity onLogout={onLogout ?? (() => undefined)} />
+          )}
         </div>
       </div>
     </div>

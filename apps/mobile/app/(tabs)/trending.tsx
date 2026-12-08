@@ -18,10 +18,9 @@ export default function TrendingScreen() {
         header={(
           <>
             <Text style={styles.heading}>Trending</Text>
-            <Text style={styles.subtitle}>Public videos ranked by recorded views and comment activity.</Text>
           </>
         )}
-        empty={<EmptyState title="Nothing trending yet" message="Public videos need recorded views, likes, or comments to appear here." />}
+        empty={<EmptyState title="Nothing trending yet" />}
         refreshing={feed.isLoading}
         onRefresh={feed.retry}
         hasMore={feed.hasMore}
@@ -36,5 +35,4 @@ export default function TrendingScreen() {
 const styles = StyleSheet.create({
   fill: { flex: 1, backgroundColor: colors.background },
   heading: { color: colors.text, fontSize: 25, fontWeight: '800', marginTop: 16 },
-  subtitle: { color: colors.muted, fontSize: 14, lineHeight: 20, marginTop: 6, marginBottom: 18 },
 });

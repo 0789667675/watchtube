@@ -2,8 +2,9 @@ import { useEffect, useState } from 'react';
 import axios from 'axios';
 import { Link, useOutletContext } from 'react-router-dom';
 import { CircleDollarSign } from 'lucide-react';
-import { apiClient, getApiErrorMessage } from '../../api/apiClient';
+import { apiClient } from '../../api/apiClient';
 import { isStudioMonetizationStatus } from './studioApi';
+import { StudioChannelSelect } from './StudioChannelSelect';
 import type { StudioMonetizationStatus, StudioOutletContext } from './studioApi';
 import { formatMinorUnits, type CreatorFinancialOverviewResponse, type CreatorEarningsBreakdownResponse } from '../../components/studio/creatorFinanceTypes';
 
@@ -24,7 +25,7 @@ function isPendingApplication(value: unknown): boolean {
 export function MonetizationPage() {
   const { profile } = useOutletContext<StudioOutletContext>();
   const [attempt, setAttempt] = useState(0);
-  const [selectedChannelId] = useState(profile.channels[0]?.id ?? '');
+  const [selectedChannelId, setSelectedChannelId] = useState(profile.channels[0]?.id ?? '');
   const [result, setResult] = useState<StatusResult>({ state: 'loading' });
   const [isApplying, setIsApplying] = useState(false);
   const [applicationError, setApplicationError] = useState('');
@@ -57,10 +58,7 @@ export function MonetizationPage() {
         if (axios.isAxiosError(requestError) && requestError.response?.status === 404) {
           setResult({ state: 'no-channel' });
         } else {
-          setResult({
-            state: 'error',
-            message: getApiErrorMessage(requestError, 'Monetization status is unavailable right now.'),
-          });
+          setResult({ state: 'error', message: 'Monetization status is unavailable right now. Please try again later.' });
         }
       });
     return () => controller.abort();
@@ -109,6 +107,22 @@ export function MonetizationPage() {
     return () => controller.abort();
   }, [activeChannelId, result]);
 
+  const handleChannelChange = (channelId: string) => {
+    setSelectedChannelId(channelId);
+    setResult({ state: 'loading' });
+    setApplicationError('');
+    setApplicationNotice('');
+    setVerifiedEarnings({ state: 'idle' });
+  };
+
+  const channelSelector = profile.channels.length > 0 ? (
+    <StudioChannelSelect
+      channels={profile.channels}
+      value={activeChannelId}
+      onChange={handleChannelChange}
+    />
+  ) : null;
+
   const handleApply = async () => {
     if (result.state !== 'ready' || result.value.channelId !== activeChannelId || !result.value.canApply || isApplying) return;
 
@@ -125,8 +139,8 @@ export function MonetizationPage() {
         value: { ...result.value, applicationStatus: 'PENDING', canApply: false, reviewerNotes: null, reviewedAt: null },
       });
       setApplicationNotice('Your application was submitted and is pending administrator review.');
-    } catch (requestError) {
-      setApplicationError(getApiErrorMessage(requestError, 'The application could not be confirmed.'));
+    } catch {
+      setApplicationError('The application could not be confirmed. Please try again later.');
     } finally {
       setIsApplying(false);
     }
@@ -135,6 +149,7 @@ export function MonetizationPage() {
   if (profile.channels.length === 0 || result.state === 'no-channel') {
     return (
       <section className="mx-auto max-w-3xl rounded-card border border-border bg-surface-light p-6 dark:bg-surface-dark sm:p-8">
+        {channelSelector && <div className="mb-5">{channelSelector}</div>}
         <h1 className="text-xl font-bold">Create a channel to continue</h1>
         <p className="mt-2 text-sm text-text-muted">Create a channel to submit a monetization application.</p>
         <Link to="/studio/content" className="mt-5 inline-flex rounded-control bg-brand-action px-4 py-2 font-semibold text-brand-foreground hover:bg-brand-action-hover">
@@ -145,12 +160,18 @@ export function MonetizationPage() {
   }
 
   if (result.state === 'loading') {
-    return <p role="status" className="p-4 text-sm text-text-muted">Loading monetization status…</p>;
+    return (
+      <div className="mx-auto max-w-4xl space-y-4">
+        {channelSelector}
+        <p role="status" className="p-4 text-sm text-text-muted">Loading monetization status…</p>
+      </div>
+    );
   }
 
   if (result.state === 'error') {
     return (
       <section role="alert" className="mx-auto max-w-3xl rounded-card border border-border bg-surface-light p-6 dark:bg-surface-dark">
+        {channelSelector && <div className="mb-5">{channelSelector}</div>}
         <h1 className="text-xl font-bold">Monetization status unavailable</h1>
         <p className="mt-2 text-sm text-text-muted">{result.message}</p>
         <button
@@ -171,11 +192,14 @@ export function MonetizationPage() {
 
   return (
     <section className="mx-auto max-w-4xl space-y-6">
-      <header>
-        <h1 className="text-2xl font-bold tracking-tight">WatchTube Partner Program</h1>
-        <p className="mt-1 text-sm text-text-muted">
-          All creators may apply; administrators review applications manually. There are no subscriber or watch-hour thresholds.
-        </p>
+      <header className="flex flex-wrap items-start justify-between gap-4">
+        <div>
+          <h1 className="text-2xl font-bold tracking-tight">WatchTube Partner Program</h1>
+          <p className="mt-1 text-sm text-text-muted">
+            All creators may apply; administrators review applications manually. There are no subscriber or watch-hour thresholds.
+          </p>
+        </div>
+        {channelSelector}
       </header>
 
       {applicationNotice && (
@@ -262,7 +286,7 @@ export function MonetizationPage() {
       <section className="rounded-card border border-border bg-surface-light p-5 dark:bg-surface-dark sm:p-6">
         <h2 className="font-semibold">Program Information</h2>
         <p className="mt-2 text-sm text-text-muted">
-          WatchTube Partner Program membership requires approval. Monetization and withdrawals are enabled only when this channel is approved and the supported financial services are available.
+          WatchTube Partner Program membership requires administrator approval; applying does not guarantee approval. Financial tools such as balance details and withdrawal requests are not available in Creator Studio at this time. No fees or payout schedule are provided here.
         </p>
       </section>
     </section>

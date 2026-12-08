@@ -45,10 +45,9 @@ interface AdminInvitation {
 const AVAILABLE_OPTIONAL_PERMISSIONS = [
   { id: 'monetization.view', label: 'View Monetization Settings' },
   { id: 'subscriptions.view', label: 'View Subscriptions Data' },
-  { id: 'finance.creator_support_view', label: 'Creator-Specific Financial Lookup' },
   { id: 'content.takedown', label: 'Execute Content Takedowns' },
   { id: 'community.manage_strikes', label: 'Issue Community Strikes' },
-  { id: 'users.suspend', label: 'Suspend User Accounts' },
+  { id: 'users.suspend', label: 'Suspend Non-Staff User Accounts' },
 ];
 
 export const AdminPositionsManager: React.FC = () => {
@@ -272,7 +271,7 @@ export const AdminPositionsManager: React.FC = () => {
     return (
       <div className="py-16 text-center text-text-muted space-y-3">
         <RefreshCw className="w-6 h-6 animate-spin mx-auto text-brand-dark" />
-        <p className="text-sm">Loading company administration hierarchy…</p>
+        <p className="text-sm">Loading administrator positions…</p>
       </div>
     );
   }

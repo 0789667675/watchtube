@@ -195,7 +195,7 @@ export const CeoCompanyDashboard: React.FC<CeoCompanyDashboardProps> = ({
     return (
       <div className="py-16 text-center text-text-muted space-y-3">
         <RefreshCw className="w-6 h-6 animate-spin mx-auto text-brand-dark" />
-        <p className="text-sm">Aggregating platform intelligence and company ledger…</p>
+        <p className="text-sm">Loading dashboard…</p>
       </div>
     );
   }

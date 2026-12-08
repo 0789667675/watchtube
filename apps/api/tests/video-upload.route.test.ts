@@ -882,6 +882,7 @@ test('CORS allows only configured origins and blocks unapproved cross-origin wri
     method: 'POST',
     headers: { Origin: 'https://viewer.example' },
   });
+
   assert.equal(allowed.status, 204);
   assert.equal(allowed.headers.get('access-control-allow-origin'), 'https://viewer.example');
   assert.equal(allowed.headers.get('access-control-allow-credentials'), 'true');
@@ -892,6 +893,17 @@ test('CORS allows only configured origins and blocks unapproved cross-origin wri
   });
   assert.equal(rejected.status, 403);
   assert.equal(rejected.headers.get('access-control-allow-origin'), null);
+});
+
+test('CORS accepts the production frontend as an explicitly configured exact origin', () => {
+  const origins = parseAllowedOrigins('https://watchtube-gray.vercel.app', true);
+
+  assert.equal(origins.has('https://watchtube-gray.vercel.app'), true);
+  assert.equal(origins.has('https://watchtube-gray.vercel.app.evil.example'), false);
+  assert.throws(
+    () => parseAllowedOrigins('https://watchtube-gray.vercel.app/*', true),
+    /exact HTTP\(S\) origins without paths or wildcards/,
+  );
 });
 
 test('verify-upload enforces Short file size limits and safely increments jobId on retry after FAILED', async () => {

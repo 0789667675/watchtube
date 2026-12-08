@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import bcrypt from 'bcryptjs';
 import { db as prisma } from '@watchtube/database';
 import { recordAuditEvent } from './audit.service';
-import { OWNER_ONLY_PERMISSIONS } from '../security/permissions';
+import { sanitizeAdminPermissions } from '../security/permissions';
 import { emitPlatformEvent } from './notifications';
 
 export interface InviteAdminInput {
@@ -58,6 +58,26 @@ export async function getAdminPositions() {
 }
 
 /**
+ * Limited assignment directory for operational partner admins.
+ * Deliberately excludes email addresses, account status, sessions, and permission records.
+ */
+export async function getAdminDirectory() {
+  await ensureAdminPositionsExist();
+  return prisma.adminPosition.findMany({
+    where: {
+      status: 'OCCUPIED',
+      userId: { not: null },
+    },
+    orderBy: { positionNumber: 'asc' },
+    select: {
+      positionNumber: true,
+      userId: true,
+      assignment: true,
+    },
+  });
+}
+
+/**
  * Generates and stores a secure, single-use, time-limited invitation for an available Admin position.
  */
 export async function inviteAdmin(input: InviteAdminInput) {
@@ -72,10 +92,8 @@ export async function inviteAdmin(input: InviteAdminInput) {
     throw new Error('An assignment description is required for this Admin position.');
   }
 
-  // Filter out any accidentally or maliciously passed owner-only permissions
-  const safePermissions = (input.customPermissions ?? []).filter(
-    (perm) => !(OWNER_ONLY_PERMISSIONS as readonly string[]).includes(perm),
-  );
+  // Reject owner-only, financial, wildcard, or unknown permissions before persisting anything.
+  const safePermissions = sanitizeAdminPermissions(input.customPermissions ?? []);
 
   await ensureAdminPositionsExist();
 
@@ -697,10 +715,8 @@ export async function updateAdminPermissions(
     throw new Error(`Admin Position ${positionNumber} not found.`);
   }
 
-  // Filter out any owner-only permissions
-  const safePermissions = customPermissions.filter(
-    (perm) => !(OWNER_ONLY_PERMISSIONS as readonly string[]).includes(perm),
-  );
+  // Reject owner-only, financial, wildcard, or unknown permissions before persisting anything.
+  const safePermissions = sanitizeAdminPermissions(customPermissions);
 
   const updated = await prisma.adminPosition.update({
     where: { positionNumber },

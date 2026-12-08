@@ -680,7 +680,7 @@ function WatchPageContent({ id }: { id: string }) {
               {formatViewCount(video.viewsCount ?? 0)}
               {formatPublishedDate(video.publishedAt, video.createdAt) && <> · {formatPublishedDate(video.publishedAt, video.createdAt)}</>}
             </p>
-            <p className="whitespace-pre-wrap text-sm">{video.description || 'No description provided.'}</p>
+            {video.description && <p className="whitespace-pre-wrap text-sm">{video.description}</p>}
           </div>
         </section>
 

@@ -78,8 +78,8 @@ test('ShortsPage enforces vertical 9:16 presentation, duration <= 180s, and reli
   // Navigation and controls
   assert.match(source, /Previous short/);
   assert.match(source, /Next short/);
-  assert.match(source, /Browse grid/);
-  assert.match(source, /Watch feed/);
+  assert.match(source, /addEventListener\('wheel', handleWheel, \{ passive: false \}\)/);
+  assert.match(source, /aria-label="Shorts"/);
 
   // Reporting and comments
   assert.match(source, /ReportModal/);
@@ -136,6 +136,7 @@ test('ShortsContent renders vertical 9:16 presentation, duration limit, and filt
     assert.match(markup, /Valid Portrait Short/);
     assert.match(markup, /aspect-\[9\/16\]/);
     assert.match(markup, /0:45/);
+    assert.doesNotMatch(markup, /Vertical 9:16 videos up to 3 minutes/);
 
     // Over-length video (>180s) must NOT be present
     assert.doesNotMatch(markup, /Over 3 Minutes Long Video/);

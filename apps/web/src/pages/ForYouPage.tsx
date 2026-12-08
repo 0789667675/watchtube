@@ -30,7 +30,6 @@ export function ForYouContent({
   page,
   videos,
   hasMore,
-  strategy,
   error,
   isLoading,
   onRetry,
@@ -40,11 +39,6 @@ export function ForYouContent({
     <section className="mx-auto w-full max-w-[1600px] px-4 py-6 sm:px-6 lg:px-8">
       <header className="mb-6">
         <h1 className="text-2xl font-bold tracking-tight sm:text-3xl">For You</h1>
-        <p className="mt-1 text-text-muted">
-          {strategy === 'personalized'
-            ? 'Recommendations shaped by your public-video viewing and interactions.'
-            : 'Explore eligible public videos. Your viewing and interactions can make recommendations more relevant.'}
-        </p>
       </header>
 
       {isLoading ? (
@@ -53,7 +47,7 @@ export function ForYouContent({
         <ErrorState message={error} onRetry={onRetry} />
       ) : videos.length === 0 ? (
         <div className="space-y-4">
-          <EmptyState title="No recommendations yet" message="Public videos will appear here when creators publish them." />
+          <EmptyState title="No recommendations yet" />
           {page > 1 && (
             <div className="text-center">
               <button
@@ -71,27 +65,29 @@ export function ForYouContent({
           <div className="grid grid-cols-1 gap-x-5 gap-y-8 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4">
             {videos.map((video) => <VideoCard key={video.id} video={video} />)}
           </div>
-          <nav aria-label="For You pages" className="flex items-center justify-center gap-3">
-            {page > 1 && (
-              <button
-                type="button"
-                onClick={() => onPageChange(page - 1)}
-                className="min-h-11 rounded-control border border-border px-4 py-2 text-sm font-semibold"
-              >
-                Previous
-              </button>
-            )}
-            <span className="text-sm text-text-muted">Page {page}</span>
-            {hasMore && (
-              <button
-                type="button"
-                onClick={() => onPageChange(page + 1)}
-                className="min-h-11 rounded-control border border-border px-4 py-2 text-sm font-semibold"
-              >
-                Next
-              </button>
-            )}
-          </nav>
+          {(page > 1 || hasMore) && (
+            <nav aria-label="For You pages" className="flex items-center justify-center gap-3">
+              {page > 1 && (
+                <button
+                  type="button"
+                  onClick={() => onPageChange(page - 1)}
+                  className="min-h-11 rounded-control border border-border px-4 py-2 text-sm font-semibold"
+                >
+                  Previous
+                </button>
+              )}
+              <span className="text-sm text-text-muted">Page {page}</span>
+              {hasMore && (
+                <button
+                  type="button"
+                  onClick={() => onPageChange(page + 1)}
+                  className="min-h-11 rounded-control border border-border px-4 py-2 text-sm font-semibold"
+                >
+                  Next
+                </button>
+              )}
+            </nav>
+          )}
         </div>
       )}
     </section>

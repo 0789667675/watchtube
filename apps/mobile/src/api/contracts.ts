@@ -746,7 +746,12 @@ export function parseCreatorVideoDetail(value: unknown): CreatorVideoDetail {
 }
 
 export function assertAuthSuccess(value: unknown, action: 'sign-in' | 'sign-out' | 'register'): void {
-  if (!isRecord(value) || (action === 'register' ? typeof value.id !== 'string' : value.success !== true)) {
+  if (
+    !isRecord(value)
+    || (action === 'register'
+      ? typeof value.id !== 'string' || typeof value.email !== 'string'
+      : value.success !== true)
+  ) {
     throw new Error(`The API did not confirm ${action}.`);
   }
 }

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import axios from 'axios';
 import Hls from 'hls.js';
 import {
@@ -7,7 +7,6 @@ import {
   ChevronUp,
   Copy,
   Flag,
-  LayoutGrid,
   MessageSquare,
   Play,
   ThumbsDown,
@@ -51,6 +50,7 @@ export interface ShortsContentProps {
   onRetry: () => void;
   onPageChange: (page: number) => void;
   initialVideoId?: string | null;
+  onActiveVideoChange?: (videoId: string | null) => void;
 }
 
 export function ShortsContent({
@@ -62,6 +62,7 @@ export function ShortsContent({
   onRetry,
   onPageChange,
   initialVideoId,
+  onActiveVideoChange,
 }: ShortsContentProps) {
   // Only portrait videos with duration <= 180 seconds are eligible Shorts
   const eligibleVideos = videos.filter(
@@ -72,7 +73,6 @@ export function ShortsContent({
     ? eligibleVideos.findIndex((v) => v.id === initialVideoId)
     : -1;
 
-  const [viewMode, setViewMode] = useState<'grid' | 'viewer'>(initialIndex >= 0 ? 'viewer' : 'grid');
   const [currentIndex, setCurrentIndex] = useState(Math.max(0, initialIndex));
   const [syncedInitialVideoId, setSyncedInitialVideoId] = useState<string | null>(
     initialIndex >= 0 ? (initialVideoId ?? null) : null,
@@ -91,7 +91,9 @@ export function ShortsContent({
   const [reportTargetId, setReportTargetId] = useState<string | null>(null);
   const [shortPlaybackErrorState, setShortPlaybackErrorState] = useState<{ key: string; message: string } | null>(null);
   const [shortPlaybackAttempt, setShortPlaybackAttempt] = useState(0);
+  const [autoplayBlocked, setAutoplayBlocked] = useState(false);
 
+  const sectionRef = useRef<HTMLElement>(null);
   const videoElementRef = useRef<HTMLVideoElement>(null);
   const hlsRef = useRef<Hls | null>(null);
   const reactionAuthDeniedRef = useRef(false);
@@ -121,7 +123,6 @@ export function ShortsContent({
     if (idx >= 0) {
       setSyncedInitialVideoId(initialVideoId);
       setCurrentIndex(idx);
-      setViewMode('viewer');
     }
   }
 
@@ -130,7 +131,7 @@ export function ShortsContent({
     hlsRef.current?.destroy();
     hlsRef.current = null;
 
-    if (viewMode !== 'viewer' || !activePlaylistUrl) return;
+    if (!activePlaylistUrl) return;
     const video = videoElementRef.current;
     if (!video) return;
 
@@ -172,26 +173,44 @@ export function ShortsContent({
     return () => {
       hlsRef.current?.destroy();
       hlsRef.current = null;
+      video.pause();
     };
-  }, [activePlaylistUrl, viewMode, shortPlaybackAttempt, shortMediaKey]);
+  }, [activePlaylistUrl, shortPlaybackAttempt, shortMediaKey]);
+
+  useEffect(() => {
+    setIsPlaying(true);
+    setShortPlaybackErrorState(null);
+    setAutoplayBlocked(false);
+  }, [activeVideoId]);
+
+  // Keep the address bar in sync with the Short currently on screen.
+  useEffect(() => {
+    if (isLoading || eligibleVideos.length === 0) return;
+    onActiveVideoChange?.(activeVideo?.id ?? null);
+  }, [activeVideo?.id, eligibleVideos.length, isLoading, onActiveVideoChange]);
 
   // Synchronize play/pause state with the underlying video element
   useEffect(() => {
     const video = videoElementRef.current;
-    if (!video || viewMode !== 'viewer' || !activePlaylistUrl) return;
+    if (!video || !activePlaylistUrl) return;
     if (isPlaying) {
       const playPromise = video.play();
-      if (playPromise && typeof playPromise.catch === 'function') {
-        playPromise.catch(() => setIsPlaying(false));
+      if (playPromise && typeof playPromise.then === 'function') {
+        playPromise
+          .then(() => setAutoplayBlocked(false))
+          .catch(() => {
+            setIsPlaying(false);
+            setAutoplayBlocked(true);
+          });
       }
     } else {
       video.pause();
     }
-  }, [isPlaying, activePlaylistUrl, viewMode]);
+  }, [isPlaying, activePlaylistUrl]);
 
   // Hydrate initial reaction status for the active Short when signed in
   useEffect(() => {
-    if (viewMode !== 'viewer' || !activeVideo?.id || reactionAuthDeniedRef.current) return;
+    if (!activeVideo?.id || reactionAuthDeniedRef.current) return;
     const targetId = activeVideo.id;
     const controller = new AbortController();
     apiClient
@@ -212,7 +231,7 @@ export function ShortsContent({
         }
       });
     return () => controller.abort();
-  }, [activeVideo?.id, viewMode]);
+  }, [activeVideo?.id]);
 
   // Load comments when comments drawer opens for current active video
   useEffect(() => {
@@ -245,10 +264,9 @@ export function ShortsContent({
 
   // Handle keyboard navigation in viewer mode
   useEffect(() => {
-    if (viewMode !== 'viewer') return;
-
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+      if (showComments && e.key !== 'Escape') return;
 
       if (e.key === 'ArrowDown' || e.key === 'j') {
         e.preventDefault();
@@ -269,13 +287,36 @@ export function ShortsContent({
         setIsMuted((prev) => !prev);
       } else if (e.key === 'Escape') {
         if (showComments) setShowComments(false);
-        else setViewMode('grid');
       }
     };
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [viewMode, currentIndex, eligibleVideos.length, showComments]);
+  }, [currentIndex, eligibleVideos.length, showComments]);
+
+  // Native non-passive wheel listener so vertical navigation can own the gesture
+  useEffect(() => {
+    const container = sectionRef.current;
+    if (!container) return;
+
+    const handleWheel = (event: WheelEvent) => {
+      const target = event.target;
+      if (target instanceof Element && target.closest('[data-shorts-scroll], input, textarea, select')) return;
+      if (showComments) return;
+      if (event.deltaY > 35 && currentIndex < eligibleVideos.length - 1) {
+        event.preventDefault();
+        setCurrentIndex((current) => Math.min(current + 1, eligibleVideos.length - 1));
+        setShowComments(false);
+      } else if (event.deltaY < -35 && currentIndex > 0) {
+        event.preventDefault();
+        setCurrentIndex((current) => Math.max(current - 1, 0));
+        setShowComments(false);
+      }
+    };
+
+    container.addEventListener('wheel', handleWheel, { passive: false });
+    return () => container.removeEventListener('wheel', handleWheel);
+  }, [currentIndex, eligibleVideos.length, showComments]);
 
   const toggleLike = async (isDislike: boolean) => {
     if (!activeVideo) return;
@@ -312,7 +353,7 @@ export function ShortsContent({
   const copyShortLink = async () => {
     if (!activeVideo) return;
     try {
-      const url = `${window.location.origin}/watch/${encodeURIComponent(activeVideo.id)}`;
+      const url = `${window.location.origin}/feed/shorts?v=${encodeURIComponent(activeVideo.id)}`;
       await navigator.clipboard.writeText(url);
       setShareFeedback('Link copied!');
       setTimeout(() => setShareFeedback(null), 3000);
@@ -355,37 +396,12 @@ export function ShortsContent({
   };
 
   return (
-    <section className="mx-auto max-w-[1500px] px-4 py-6 sm:px-6 lg:px-8">
-      <header className="mb-6 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-        <div>
-          <h1 className="text-2xl font-bold">Shorts</h1>
-          <p className="mt-1 text-sm text-text-muted">
-            Vertical 9:16 videos up to 3 minutes ({MAX_SHORT_DURATION_SECONDS}s).
-          </p>
-        </div>
-        {eligibleVideos.length > 0 && (
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => {
-                setViewMode(viewMode === 'viewer' ? 'grid' : 'viewer');
-                setShowComments(false);
-              }}
-              className="inline-flex min-h-11 items-center gap-2 rounded-full border border-border bg-surface-light px-4 text-sm font-semibold transition hover:bg-surface-hover dark:bg-surface-dark"
-            >
-              {viewMode === 'viewer' ? (
-                <>
-                  <LayoutGrid className="h-4 w-4" /> Browse grid
-                </>
-              ) : (
-                <>
-                  <Play className="h-4 w-4" /> Watch feed
-                </>
-              )}
-            </button>
-          </div>
-        )}
-      </header>
+    <section
+      ref={sectionRef}
+      aria-label="Shorts"
+      className="mx-auto max-w-[1500px] px-0 py-2 sm:px-4 sm:py-4 lg:px-8"
+    >
+      <h1 className="sr-only">Shorts</h1>
 
       {error && (
         <div role="alert" className="mt-6 rounded-card border border-border bg-surface-light p-4 text-sm dark:bg-surface-dark">
@@ -403,11 +419,10 @@ export function ShortsContent({
       {!isLoading && !error && eligibleVideos.length === 0 && (
         <div className="mt-8 rounded-card border border-border bg-surface-light p-8 text-center dark:bg-surface-dark">
           <h2 className="font-semibold">No Shorts yet</h2>
-          <p className="mt-1 text-sm text-text-muted">Published portrait videos will appear here.</p>
         </div>
       )}
 
-      {!isLoading && eligibleVideos.length > 0 && viewMode === 'viewer' && activeVideo && (
+      {!isLoading && eligibleVideos.length > 0 && activeVideo && (
         <div className="relative mx-auto flex max-w-[540px] items-center justify-center py-2">
           {/* Main 9:16 vertical player container */}
           <div
@@ -475,13 +490,21 @@ export function ShortsContent({
             {!isPlaying && (
               <button
                 type="button"
-                onClick={() => setIsPlaying(true)}
+                onClick={() => {
+                  setIsPlaying(true);
+                  setAutoplayBlocked(false);
+                }}
                 aria-label="Play"
-                className="absolute inset-0 flex items-center justify-center bg-black/30 text-white"
+                className="absolute inset-0 flex flex-col items-center justify-center bg-black/30 text-white"
               >
                 <div className="rounded-full bg-black/60 p-4">
                   <Play className="h-8 w-8 text-white" />
                 </div>
+                {autoplayBlocked && (
+                  <p className="mt-3 max-w-64 px-4 text-center text-xs font-medium text-white/90">
+                    Autoplay was paused by your browser. Select play to start this Short.
+                  </p>
+                )}
               </button>
             )}
 
@@ -645,7 +668,10 @@ export function ShortsContent({
 
           {/* Comments side drawer */}
           {showComments && (
-            <div className="absolute right-0 top-0 z-40 flex h-full w-full max-w-[420px] flex-col rounded-card border border-border bg-surface-light p-4 shadow-2xl dark:bg-surface-dark sm:w-80">
+            <div
+              data-shorts-scroll
+              className="absolute right-0 top-0 z-40 flex h-full w-full max-w-[420px] flex-col rounded-card border border-border bg-surface-light p-4 shadow-2xl dark:bg-surface-dark sm:w-80"
+            >
               <div className="flex items-center justify-between border-b border-divider pb-2">
                 <h3 className="text-sm font-bold">Comments</h3>
                 <button
@@ -719,61 +745,14 @@ export function ShortsContent({
         </div>
       )}
 
-      {!isLoading && eligibleVideos.length > 0 && viewMode === 'grid' && (
-        <>
-          <div className="mt-6 grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
-            {eligibleVideos.map((video, idx) => (
-              <button
-                key={video.id}
-                type="button"
-                onClick={() => {
-                  setCurrentIndex(idx);
-                  setViewMode('viewer');
-                }}
-                className="group min-w-0 text-left focus-visible:outline focus-visible:outline-2 focus-visible:outline-focus"
-              >
-                <div className="relative mx-auto aspect-[9/16] w-full max-w-52 overflow-hidden rounded-card bg-surface-subtle transition-transform duration-200 group-hover:scale-[1.02]">
-                  {video.thumbnailUrl ? (
-                    <img src={video.thumbnailUrl} alt="" className="h-full w-full object-cover" />
-                  ) : (
-                    <div className="flex h-full items-center justify-center text-sm text-text-muted">
-                      Short
-                    </div>
-                  )}
-                  {video.duration != null && (
-                    <span className="absolute bottom-2 right-2 rounded bg-black/85 px-1.5 py-0.5 text-xs font-semibold text-white">
-                      {formatDuration(video.duration)}
-                    </span>
-                  )}
-                </div>
-                <h2 className="mt-2 line-clamp-2 text-sm font-semibold">{video.title}</h2>
-                <p className="mt-1 text-xs text-text-muted">
-                  {video.channel.name} · {formatViewCount(video.viewsCount)}
-                </p>
-              </button>
-            ))}
-          </div>
-
-          <nav className="mt-8 flex justify-center gap-3" aria-label="Shorts pagination">
-            <button
-              type="button"
-              disabled={page <= 1}
-              onClick={() => onPageChange(page - 1)}
-              className="rounded-control border border-border px-4 py-2 text-sm disabled:opacity-50"
-            >
-              Previous
-            </button>
-            <span className="flex items-center text-sm text-text-muted">Page {page}</span>
-            <button
-              type="button"
-              disabled={!hasMore}
-              onClick={() => onPageChange(page + 1)}
-              className="rounded-control border border-border px-4 py-2 text-sm disabled:opacity-50"
-            >
-              Next
-            </button>
-          </nav>
-        </>
+      {!isLoading && eligibleVideos.length > 0 && hasMore && currentIndex >= eligibleVideos.length - 2 && (
+        <button
+          type="button"
+          onClick={() => onPageChange(page + 1)}
+          className="mx-auto mt-3 block rounded-full border border-border px-4 py-2 text-sm font-semibold hover:bg-surface-hover"
+        >
+          Load more
+        </button>
       )}
 
       {reportTargetId && (
@@ -808,14 +787,22 @@ export function ShortsPage() {
     const controller = new AbortController();
     apiClient
       .get<ShortsResponse>('/api/v1/feed/shorts', { params: { page }, signal: controller.signal })
-      .then(({ data }) =>
-        setResult({
-          key: requestKey,
-          videos: data.videos,
-          hasMore: data.pagination.hasMore,
-          error: null,
-        }),
-      )
+      .then(({ data }) => {
+        setResult((previous) => {
+          const seen = new Set<string>();
+          const videos = [...(page > 1 ? previous?.videos ?? [] : []), ...data.videos].filter((video) => {
+            if (seen.has(video.id)) return false;
+            seen.add(video.id);
+            return true;
+          });
+          return {
+            key: requestKey,
+            videos,
+            hasMore: data.pagination.hasMore,
+            error: null,
+          };
+        });
+      })
       .catch((requestError: unknown) => {
         if (controller.signal.aborted) return;
         setResult({
@@ -827,6 +814,15 @@ export function ShortsPage() {
       });
     return () => controller.abort();
   }, [page, requestNumber, requestKey]);
+
+  const updateActiveVideo = useCallback((videoId: string | null) => {
+    setSearchParams((currentParams) => {
+      const next = new URLSearchParams(currentParams);
+      if (videoId) next.set('v', videoId);
+      else next.delete('v');
+      return next;
+    }, { replace: true });
+  }, [setSearchParams]);
 
   const goToPage = (nextPage: number) => {
     setSearchParams((currentParams) => {
@@ -847,6 +843,7 @@ export function ShortsPage() {
       onRetry={() => setRequestNumber((val) => val + 1)}
       onPageChange={goToPage}
       initialVideoId={initialVideoId}
+      onActiveVideoChange={updateActiveVideo}
     />
   );
 }

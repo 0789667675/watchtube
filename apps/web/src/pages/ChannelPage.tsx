@@ -263,33 +263,35 @@ function ChannelPageContent({ handle }: { handle: string }) {
           <section className="mt-8">
             <h2 className="mb-5 text-xl font-bold">Videos</h2>
             {channelVideos.length === 0 ? (
-              <EmptyState title="No public videos yet" message="Videos this channel makes public will appear here." />
+              <EmptyState title="No public videos yet" />
             ) : (
               <>
                 <div className="grid grid-cols-1 gap-x-5 gap-y-8 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4">
                   {channelVideos.map((video) => <VideoCard key={video.id} video={video} />)}
                 </div>
-                <nav aria-label="Channel pages" className="mt-8 flex items-center justify-center gap-3">
-                  {page > 1 && (
-                    <button
-                      type="button"
-                      onClick={() => goToChannelPage(page - 1)}
-                      className="min-h-11 rounded-control border border-border px-4 py-2 text-sm font-semibold"
-                    >
-                      Previous
-                    </button>
-                  )}
-                  <span className="text-sm text-text-muted">Page {page}</span>
-                  {channelHasMore && (
-                    <button
-                      type="button"
-                      onClick={() => goToChannelPage(page + 1)}
-                      className="min-h-11 rounded-control border border-border px-4 py-2 text-sm font-semibold"
-                    >
-                      Next
-                    </button>
-                  )}
-                </nav>
+                {(page > 1 || channelHasMore) && (
+                  <nav aria-label="Channel pages" className="mt-8 flex items-center justify-center gap-3">
+                    {page > 1 && (
+                      <button
+                        type="button"
+                        onClick={() => goToChannelPage(page - 1)}
+                        className="min-h-11 rounded-control border border-border px-4 py-2 text-sm font-semibold"
+                      >
+                        Previous
+                      </button>
+                    )}
+                    <span className="text-sm text-text-muted">Page {page}</span>
+                    {channelHasMore && (
+                      <button
+                        type="button"
+                        onClick={() => goToChannelPage(page + 1)}
+                        className="min-h-11 rounded-control border border-border px-4 py-2 text-sm font-semibold"
+                      >
+                        Next
+                      </button>
+                    )}
+                  </nav>
+                )}
               </>
             )}
           </section>

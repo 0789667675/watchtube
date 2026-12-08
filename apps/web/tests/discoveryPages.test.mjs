@@ -27,7 +27,8 @@ test('trending and search discovery pages render loading and empty-query states 
       { initialEntries: ['/'] },
       createElement(HomePage),
     ));
-    assert.match(home, /Discover something great/);
+    assert.match(home, /<h1[^>]*>Discover<\/h1>/);
+    assert.doesNotMatch(home, /Explore the latest videos from WatchTube creators/);
     assert.match(home, /Loading videos/);
 
     const subscriptions = renderToStaticMarkup(createElement(
@@ -36,6 +37,7 @@ test('trending and search discovery pages render loading and empty-query states 
       createElement(SubscriptionsPage),
     ));
     assert.match(subscriptions, /<h1[^>]*>Subscriptions<\/h1>/);
+    assert.doesNotMatch(subscriptions, /Recent videos from channels you follow/);
     assert.match(subscriptions, /Loading subscriptions/);
 
     const trending = renderToStaticMarkup(createElement(
@@ -69,6 +71,7 @@ test('trending and search discovery pages render loading and empty-query states 
       createElement(ForYouPage),
     ));
     assert.match(forYou, /<h1[^>]*>For You<\/h1>/);
+    assert.doesNotMatch(forYou, /Recommendations shaped by your public-video viewing/);
     assert.match(forYou, /Loading For You recommendations/);
   } finally {
     await vite.close();
@@ -172,7 +175,7 @@ test('discovery result views render API-error retry and honest empty states', as
       onPageChange() {},
     }));
     assert.match(trendingEmpty, /Nothing trending yet/);
-    assert.match(trendingEmpty, /No public videos have recorded valid views, positive reactions, or comments/);
+    assert.doesNotMatch(trendingEmpty, /recorded valid views, positive reactions, or comments/);
     assert.match(trendingEmpty, /Previous page/);
 
     const trendingError = render(createElement(TrendingContent, {

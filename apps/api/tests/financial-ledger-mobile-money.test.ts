@@ -613,13 +613,14 @@ test('Owner-only permissions and audit log redaction strictly isolate financial 
   };
   assert.equal(hasPermission(defaultAdmin, 'finance.creator_support_view'), false);
 
+  // Even an explicitly stored financial permission is inert for partner ADMIN.
   const supportAdmin = {
     role: 'ADMIN',
     status: 'GOOD_STANDING',
     positionStatus: 'OCCUPIED',
     permissions: ['finance.creator_support_view'],
   };
-  assert.equal(hasPermission(supportAdmin, 'finance.creator_support_view'), true);
+  assert.equal(hasPermission(supportAdmin, 'finance.creator_support_view'), false);
   assert.equal(hasPermission(supportAdmin, 'finance.view_company_revenue'), false);
 
   // Audit metadata redaction covers payment/provider credentials & phone PII

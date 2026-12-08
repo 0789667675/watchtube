@@ -14,6 +14,7 @@ import {
   isStudioChannelSettings,
   STUDIO_CHANNEL_IMAGE_MAX_FILE_SIZE,
 } from './studioApi';
+import { StudioChannelSelect } from './StudioChannelSelect';
 import type {
   StudioChannelImageConfirmation,
   StudioChannelImagePurpose,
@@ -92,7 +93,7 @@ async function confirmChannelImage(
 
 export function SettingsPage() {
   const { profile, updateChannel } = useOutletContext<StudioOutletContext>();
-  const [selectedChannelId] = useState(profile.channels[0]?.id ?? '');
+  const [selectedChannelId, setSelectedChannelId] = useState(profile.channels[0]?.id ?? '');
   const [attempt, setAttempt] = useState(0);
   const [loadResult, setLoadResult] = useState<SettingsLoadResult>({
     channelId: '',
@@ -357,17 +358,27 @@ export function SettingsPage() {
   }
 
   const selectedChannel = profile.channels.find((channel) => channel.id === selectedChannelId);
+  const handleChannelChange = (channelId: string) => {
+    setSelectedChannelId(channelId);
+    setLoadResult({ channelId, status: 'loading' });
+    setSaveError('');
+    setSaveNotice('');
+    setImageUploads(emptyImageUploadStates());
+    setFailedPreviewUrls(new Set());
+  };
 
   return (
     <section className="mx-auto max-w-4xl space-y-6">
       <header className="flex flex-wrap items-end justify-between gap-4">
         <div>
           <h1 className="text-2xl font-bold tracking-tight">Creator settings</h1>
-          <p className="mt-1 text-sm text-text-muted">Manage saved channel details and review account identity.</p>
         </div>
-        {selectedChannel && (
-          <p className="text-sm font-medium text-text-muted">{selectedChannel.name}</p>
-        )}
+        <StudioChannelSelect
+          channels={profile.channels}
+          value={selectedChannelId}
+          onChange={handleChannelChange}
+          disabled={imageUploadBusy || isSubmitting}
+        />
       </header>
 
       <section aria-labelledby="account-settings-title" className="rounded-card border border-border bg-surface-light p-5 dark:bg-surface-dark sm:p-6">

@@ -32,7 +32,6 @@ export function SubscriptionsContent({
     <section className="mx-auto w-full max-w-[1600px] px-4 py-6 sm:px-6 lg:px-8">
       <header className="mb-6">
         <h1 className="text-2xl font-bold tracking-tight sm:text-3xl">Subscriptions</h1>
-        <p className="mt-1 text-text-muted">Recent videos from channels you follow.</p>
       </header>
 
       {isLoading ? (
@@ -40,7 +39,6 @@ export function SubscriptionsContent({
       ) : isSignedOut ? (
         <div className="mx-auto max-w-xl py-16 text-center">
           <h2 className="font-semibold">Sign in to see your subscriptions</h2>
-          <p className="mt-2 text-sm text-text-muted">Your subscribed channels and their latest videos will appear here.</p>
           <SignInLink className="mt-5 inline-flex rounded-control bg-brand-action px-5 py-2.5 font-semibold text-brand-foreground hover:bg-brand-action-hover">
             Sign in
           </SignInLink>
@@ -49,7 +47,7 @@ export function SubscriptionsContent({
         <ErrorState message={error} onRetry={onRetry} />
       ) : videos.length === 0 ? (
         <div className="space-y-4">
-          <EmptyState title="No videos in your feed yet" message="New public videos from channels you subscribe to will appear here." />
+          <EmptyState title="No videos in your feed yet" />
           {page > 1 && (
             <div className="text-center">
               <button
@@ -67,27 +65,29 @@ export function SubscriptionsContent({
           <div className="grid grid-cols-1 gap-x-5 gap-y-8 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4">
             {videos.map((video) => <VideoCard key={video.id} video={video} />)}
           </div>
-          <nav aria-label="Subscriptions pages" className="flex items-center justify-center gap-3">
-            {page > 1 && (
-              <button
-                type="button"
-                onClick={() => onPageChange(page - 1)}
-                className="min-h-11 rounded-control border border-border px-4 py-2 text-sm font-semibold"
-              >
-                Previous
-              </button>
-            )}
-            <span className="text-sm text-text-muted">Page {page}</span>
-            {hasMore && (
-              <button
-                type="button"
-                onClick={() => onPageChange(page + 1)}
-                className="min-h-11 rounded-control border border-border px-4 py-2 text-sm font-semibold"
-              >
-                Next
-              </button>
-            )}
-          </nav>
+          {(page > 1 || hasMore) && (
+            <nav aria-label="Subscriptions pages" className="flex items-center justify-center gap-3">
+              {page > 1 && (
+                <button
+                  type="button"
+                  onClick={() => onPageChange(page - 1)}
+                  className="min-h-11 rounded-control border border-border px-4 py-2 text-sm font-semibold"
+                >
+                  Previous
+                </button>
+              )}
+              <span className="text-sm text-text-muted">Page {page}</span>
+              {hasMore && (
+                <button
+                  type="button"
+                  onClick={() => onPageChange(page + 1)}
+                  className="min-h-11 rounded-control border border-border px-4 py-2 text-sm font-semibold"
+                >
+                  Next
+                </button>
+              )}
+            </nav>
+          )}
         </div>
       )}
     </section>

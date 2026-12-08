@@ -45,9 +45,7 @@ export function TrendingContent({
     <section className="mx-auto w-full max-w-[1600px] px-4 py-6 sm:px-6 lg:px-8">
       <header className="mb-6">
         <h1 className="text-2xl font-bold tracking-tight sm:text-3xl">Trending</h1>
-        <p className="mt-1 text-text-muted">
-          Public videos ranked by valid views, positive reactions, and comments. Times use UTC.
-        </p>
+        <p className="mt-1 text-text-muted">Times shown in UTC.</p>
         <div className="mt-4 flex gap-2" aria-label="Trending time window">
           <button
             type="button"
@@ -74,7 +72,7 @@ export function TrendingContent({
         <ErrorState message={error} onRetry={onRetry} />
       ) : videos.length === 0 ? (
         <div className="space-y-4">
-          <EmptyState title="Nothing trending yet" message="No public videos have recorded valid views, positive reactions, or comments in this time window." />
+          <EmptyState title="Nothing trending yet" />
           {page > 1 && (
             <div className="text-center">
               <button
@@ -108,27 +106,29 @@ export function TrendingContent({
               </div>
             ))}
           </div>
-          <nav aria-label="Trending pages" className="flex items-center justify-center gap-3">
-            {page > 1 && (
-              <button
-                type="button"
-                onClick={() => onPageChange(page - 1)}
-                className="min-h-11 rounded-control border border-border px-4 py-2 text-sm font-semibold"
-              >
-                Previous
-              </button>
-            )}
-            <span className="text-sm text-text-muted">Page {page}</span>
-            {hasMore && (
-              <button
-                type="button"
-                onClick={() => onPageChange(page + 1)}
-                className="min-h-11 rounded-control border border-border px-4 py-2 text-sm font-semibold"
-              >
-                Next
-              </button>
-            )}
-          </nav>
+          {(page > 1 || hasMore) && (
+            <nav aria-label="Trending pages" className="flex items-center justify-center gap-3">
+              {page > 1 && (
+                <button
+                  type="button"
+                  onClick={() => onPageChange(page - 1)}
+                  className="min-h-11 rounded-control border border-border px-4 py-2 text-sm font-semibold"
+                >
+                  Previous
+                </button>
+              )}
+              <span className="text-sm text-text-muted">Page {page}</span>
+              {hasMore && (
+                <button
+                  type="button"
+                  onClick={() => onPageChange(page + 1)}
+                  className="min-h-11 rounded-control border border-border px-4 py-2 text-sm font-semibold"
+                >
+                  Next
+                </button>
+              )}
+            </nav>
+          )}
         </div>
       )}
     </section>

@@ -73,7 +73,11 @@ export function StudioLayout() {
           <p className="text-xs font-semibold uppercase tracking-wide text-text-muted">Creator account</p>
           <p className="mt-2 truncate text-sm font-semibold" title={state.user.email}>{state.user.email}</p>
           <p className="mt-1 text-xs text-text-muted">
-            {state.user.channels.length === 1 ? '1 channel owned' : 'Channel setup required'}
+            {state.user.channels.length === 0
+              ? 'No channels yet'
+              : state.user.channels.length === 1
+                ? '1 channel owned'
+                : `${state.user.channels.length} channels owned`}
           </p>
         </div>
         <nav aria-label="Studio navigation" className="flex-1 space-y-1 overflow-y-auto p-4">
@@ -110,7 +114,7 @@ export function StudioLayout() {
             <ThemeToggle />
             <AccountControls />
             <Link
-              to="/studio/content"
+              to="/studio/content?upload=video"
               className="rounded-control bg-brand-action px-3 py-2 text-sm font-semibold text-brand-foreground transition hover:bg-brand-action-hover sm:px-4"
             >
               Upload video

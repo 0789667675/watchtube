@@ -12,9 +12,7 @@
         try {
           const preference = localStorage.getItem('theme');
           const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
-          const theme = preference === 'dark' || (preference !== 'light' && prefersDark)
-            ? 'dark'
-            : 'light';
+          const theme = preference === 'light' ? 'light' : 'dark';
 
           root.classList.toggle('dark', theme === 'dark');
           root.dataset.theme = theme;
@@ -25,7 +23,7 @@
             ?.setAttribute('content', theme === 'dark' ? '#000000' : '#F4F7FB');
         } catch (error) {
           console.error('Unable to read the WatchTube theme preference.', error);
-          const theme = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+          const theme = 'dark';
 
           root.classList.toggle('dark', theme === 'dark');
           root.dataset.theme = theme;

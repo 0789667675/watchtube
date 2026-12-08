@@ -222,9 +222,9 @@ export default function StudioScreen() {
           <View style={styles.header}>
             <View style={styles.channelCard}>
               <View style={styles.channelMeta}>
-                <Text style={styles.channelName}>{channel?.name ?? 'Your Channel'}</Text>
+                <Text style={styles.channelName}>{channel?.name ?? 'No channel yet'}</Text>
                 <Text style={styles.channelHandle}>
-                  {channel ? formatChannelHandle(channel.handle) : user.email}
+                  {channel ? formatChannelHandle(channel.handle) : `${user.email} · Create a channel from the Account tab to upload.`}
                 </Text>
               </View>
               <ActionButton
@@ -246,7 +246,6 @@ export default function StudioScreen() {
           ) : (
             <EmptyState
               title="No videos yet"
-              message="Upload standard videos or Shorts to grow your audience on WatchTube."
             />
           )
         }
@@ -318,7 +317,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 4,
     paddingVertical: 1,
   },
-  shortsTagText: { color: '#fff', fontSize: 10, fontWeight: '800' },
+  shortsTagText: { color: colors.onAccent, fontSize: 10, fontWeight: '800' },
   videoDetails: { flex: 1, justifyContent: 'center', gap: 5 },
   videoTitle: { color: colors.text, fontSize: 14, fontWeight: '700', lineHeight: 18 },
   badgeRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 6, alignItems: 'center' },

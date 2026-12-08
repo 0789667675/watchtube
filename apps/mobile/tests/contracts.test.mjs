@@ -24,11 +24,13 @@ import {
 } from '../src/api/contracts.ts';
 import {
   apiClient,
+  createWatchTubeApiClient,
   getApiErrorMessage,
   getSessionCheckFailure,
   getUploadTransferErrorMessage,
   getUploadTransferStatusError,
   resolveApiBaseUrl,
+  subscribeToUnauthorized,
 } from '../src/api/client.ts';
 import {
   getVisibleReaction,
@@ -44,7 +46,11 @@ import {
   validateSelectedVideoFile,
   validateShortVideoDimensions,
 } from '../src/api/uploadWorkflow.ts';
-import { shouldRefreshSessionOnForeground } from '../src/auth/sessionLifecycle.ts';
+import {
+  shouldClearLocalSessionAfterLogout,
+  shouldRefreshSessionOnForeground,
+} from '../src/auth/sessionLifecycle.ts';
+import { createMobileAuthApi } from '../src/auth/authApi.ts';
 import { formatChannelHandle, formatFileSize } from '../src/utils/format.ts';
 
 function requestError(status, data = {}, code) {
@@ -155,6 +161,34 @@ test('session checks clear expired or forbidden sessions but preserve sessions o
   });
 });
 
+test('mobile API notifies auth on expired sessions but ignores login 401 responses', async () => {
+  const client = createWatchTubeApiClient('https://api.example.test/api/v1');
+  let unauthorizedCount = 0;
+  const unsubscribe = subscribeToUnauthorized(() => {
+    unauthorizedCount += 1;
+  });
+  const previousAdapter = client.defaults.adapter;
+  client.defaults.adapter = async (config) => {
+    const error = new Error('Unauthorized');
+    Object.assign(error, {
+      isAxiosError: true,
+      config,
+      response: { status: 401, data: { error: 'Unauthorized' }, config },
+    });
+    throw error;
+  };
+
+  try {
+    await assert.rejects(client.get('/auth/me'));
+    assert.equal(unauthorizedCount, 1);
+    await assert.rejects(client.post('/auth/login', {}));
+    assert.equal(unauthorizedCount, 1);
+  } finally {
+    client.defaults.adapter = previousAdapter;
+    unsubscribe();
+  }
+});
+
 test('session revalidation runs only when the app returns from a non-active state', () => {
   assert.equal(shouldRefreshSessionOnForeground('background', 'active'), true);
   assert.equal(shouldRefreshSessionOnForeground('inactive', 'active'), true);
@@ -162,6 +196,19 @@ test('session revalidation runs only when the app returns from a non-active stat
   assert.equal(shouldRefreshSessionOnForeground(null, 'active'), false);
   assert.equal(shouldRefreshSessionOnForeground(undefined, 'active'), false);
   assert.equal(shouldRefreshSessionOnForeground('background', 'inactive'), false);
+});
+
+test('mobile logout clears local state only after the API responds', () => {
+  const responseError = Object.assign(new Error('session store unavailable'), {
+    isAxiosError: true,
+    response: { status: 503 },
+  });
+  const networkError = Object.assign(new Error('network unavailable'), {
+    isAxiosError: true,
+    code: 'ERR_NETWORK',
+  });
+  assert.equal(shouldClearLocalSessionAfterLogout(responseError), true);
+  assert.equal(shouldClearLocalSessionAfterLogout(networkError), false);
 });
 
 test('API errors retain server messages and explain common status and network failures', () => {
@@ -320,8 +367,65 @@ test('session parser includes user channels and administrative positions when pr
   assert.equal(parsed.positionNumber, 1);
   assert.deepEqual(parsed.permissions, ['creators.manage', 'support.respond']);
 
-  assert.doesNotThrow(() => assertAuthSuccess({ id: 'user-new' }, 'register'));
+  assert.doesNotThrow(() => assertAuthSuccess({ id: 'user-new', email: 'new@example.test' }, 'register'));
   assert.throws(() => assertAuthSuccess({}, 'register'), /did not confirm register/);
+});
+
+test('mobile auth API uses current registration, session, password reset, and email verification contracts', async () => {
+  const calls = [];
+  const responses = {
+    '/auth/register': { id: 'user-1', email: 'person@example.test' },
+    '/auth/login': { success: true },
+    '/auth/logout': { success: true },
+    '/auth/me': { id: 'user-1', email: 'person@example.test', channels: [] },
+    '/auth/password-reset/request': { success: true, message: 'If an account exists, instructions may be sent.' },
+    '/auth/password-reset/confirm': { success: true },
+    '/auth/email-verification/request': { success: true, alreadyVerified: true },
+    '/auth/email-verification/confirm': { success: true },
+  };
+  const auth = createMobileAuthApi(
+    async (path, body) => {
+      calls.push({ path, body });
+      return responses[path];
+    },
+    async (path) => {
+      calls.push({ path });
+      return responses[path];
+    },
+  );
+
+  await auth.register('person@example.test', 'password-123');
+  await auth.signIn('person@example.test', 'password-123');
+  assert.deepEqual(await auth.currentUser(), responses['/auth/me']);
+  await auth.signOut();
+  await auth.requestPasswordReset('person@example.test');
+  await auth.confirmPasswordReset('a'.repeat(32), 'new-password-123');
+  assert.deepEqual(await auth.requestEmailVerification(), {
+    alreadyVerified: true,
+    message: undefined,
+  });
+  await auth.confirmEmailVerification('b'.repeat(32));
+
+  assert.deepEqual(calls, [
+    { path: '/auth/register', body: { email: 'person@example.test', password: 'password-123' } },
+    { path: '/auth/login', body: { email: 'person@example.test', password: 'password-123' } },
+    { path: '/auth/me' },
+    { path: '/auth/logout', body: undefined },
+    { path: '/auth/password-reset/request', body: { email: 'person@example.test' } },
+    { path: '/auth/password-reset/confirm', body: { token: 'a'.repeat(32), password: 'new-password-123' } },
+    { path: '/auth/email-verification/request', body: undefined },
+    { path: '/auth/email-verification/confirm', body: { token: 'b'.repeat(32) } },
+  ]);
+});
+
+test('mobile auth API rejects malformed registration and action responses', async () => {
+  const auth = createMobileAuthApi(
+    async (path) => (path === '/auth/register' ? { id: 'user-1' } : { success: false }),
+    async () => null,
+  );
+  await assert.rejects(() => auth.register('person@example.test', 'password-123'), /did not confirm register/);
+  await assert.rejects(() => auth.signOut(), /did not confirm sign-out/);
+  await assert.rejects(() => auth.confirmEmailVerification('b'.repeat(32)), /did not confirm email verification/);
 });
 
 test('API base URL resolver enforces HTTPS in production while allowing HTTP in development', () => {

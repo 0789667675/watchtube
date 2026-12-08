@@ -19,8 +19,10 @@ export const LoginPage: React.FC = () => {
   const [error, setError] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const redirectState = location.state as {
+    registered?: unknown;
     from?: { pathname?: unknown; search?: unknown; hash?: unknown };
   } | null;
+  const registrationComplete = redirectState?.registered === true;
   const requestedPath = redirectState?.from?.pathname;
   const returnTo = typeof requestedPath === 'string'
     && requestedPath.startsWith('/')
@@ -66,6 +68,11 @@ export const LoginPage: React.FC = () => {
           </div>
         </div>
         <h2 className="text-2xl font-bold font-display text-center mb-6">Welcome Back</h2>
+        {registrationComplete && (
+          <p role="status" className="mb-4 text-sm text-green-700 dark:text-green-400">
+            Account created. Sign in to continue.
+          </p>
+        )}
         {state.status === 'unavailable' && <p role="alert" className="mb-4 text-sm text-red-600">{state.message}</p>}
 
         <form onSubmit={handleSubmit(onSubmit)} className="space-y-4">

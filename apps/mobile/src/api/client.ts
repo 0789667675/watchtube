@@ -47,12 +47,30 @@ const apiConfigurationError = resolvedConfig.error;
 const apiBaseUrl = resolvedConfig.baseUrl;
 
 export function createWatchTubeApiClient(baseURL?: string): AxiosInstance {
-  return create({
+  const client = create({
     baseURL,
     timeout: 15_000,
     withCredentials: true,
     headers: { Accept: 'application/json' },
   });
+  client.interceptors.response.use(undefined, (error: unknown) => {
+    if (
+      isAxiosError(error)
+      && error.response?.status === 401
+      && !/\/auth\/(?:login|register)(?:[?#]|$)/.test(error.config?.url ?? '')
+    ) {
+      unauthorizedListeners.forEach((listener) => listener());
+    }
+    return Promise.reject(error);
+  });
+  return client;
+}
+
+const unauthorizedListeners = new Set<() => void>();
+
+export function subscribeToUnauthorized(listener: () => void): () => void {
+  unauthorizedListeners.add(listener);
+  return () => unauthorizedListeners.delete(listener);
 }
 
 export const apiClient = createWatchTubeApiClient(apiBaseUrl);

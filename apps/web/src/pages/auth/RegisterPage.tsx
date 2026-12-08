@@ -3,7 +3,8 @@ import { useForm } from 'react-hook-form';
 import { Link, useNavigate } from 'react-router-dom';
 import { ApertureLogo } from '../../components/brand/ApertureLogo';
 import { ThemeToggle } from '../../components/theme/ThemeToggle';
-import { apiClient, getApiErrorMessage } from '../../api/apiClient';
+import { getApiErrorMessage } from '../../api/apiClient';
+import { authApi } from '../../auth/authApi';
 
 interface RegisterForm {
   email: string;
@@ -20,7 +21,7 @@ export const RegisterPage: React.FC = () => {
     setError('');
     setIsSubmitting(true);
     try {
-      await apiClient.post('/api/v1/auth/register', data);
+      await authApi.register(data.email, data.password);
       navigate('/auth/login', { state: { registered: true } });
     } catch (requestError) {
       setError(getApiErrorMessage(requestError, 'Account creation failed. Please try again.'));

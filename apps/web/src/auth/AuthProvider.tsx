@@ -8,13 +8,17 @@ import {
   type ReactNode,
 } from 'react';
 import {
-  apiClient,
   getApiErrorMessage,
   subscribeToUnauthorized,
 } from '../api/apiClient';
+import { authApi } from './authApi';
 import { AuthContext, type AuthContextValue } from './authContext';
 import type { AuthChannel, AuthState } from './authTypes';
 import { isAuthUser } from './authTypes';
+import {
+  shouldClearLocalSessionAfterLogout,
+  shouldRefreshSessionOnVisibilityChange,
+} from './sessionLifecycle';
 
 function authenticationError(error: unknown): string {
   return getApiErrorMessage(error, 'Your WatchTube account could not be verified. Please retry.');
@@ -34,7 +38,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const restore = useCallback(async (signal?: AbortSignal) => {
     const request = ++requestVersion.current;
     try {
-      const { data } = await apiClient.get<unknown>('/api/v1/auth/me', { signal });
+      const data = await authApi.currentUser(signal);
       if (!isAuthUser(data)) {
         throw new Error('The account response was invalid.');
       }
@@ -59,12 +63,26 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     return () => controller.abort();
   }, [restore]);
 
+  useEffect(() => {
+    if (typeof document === 'undefined') return undefined;
+    let previousVisibility = document.visibilityState;
+    const refreshWhenVisible = () => {
+      const nextVisibility = document.visibilityState;
+      if (shouldRefreshSessionOnVisibilityChange(previousVisibility, nextVisibility)) {
+        void restore();
+      }
+      previousVisibility = nextVisibility;
+    };
+    document.addEventListener('visibilitychange', refreshWhenVisible);
+    return () => document.removeEventListener('visibilitychange', refreshWhenVisible);
+  }, [restore]);
+
   const login = useCallback(async (credentials: { email: string; password: string }) => {
     const request = ++requestVersion.current;
     setState({ status: 'loading' });
     try {
-      await apiClient.post('/api/v1/auth/login', credentials);
-      const { data } = await apiClient.get<unknown>('/api/v1/auth/me');
+      await authApi.login(credentials.email, credentials.password);
+      const data = await authApi.currentUser();
       if (!isAuthUser(data)) {
         throw new Error('The account response was invalid.');
       }
@@ -82,7 +100,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const logout = useCallback(async () => {
-    await apiClient.post('/api/v1/auth/logout');
+    try {
+      await authApi.logout();
+    } catch (error) {
+      if (shouldClearLocalSessionAfterLogout(error)) clearSession();
+      throw error;
+    }
     clearSession();
   }, [clearSession]);
 

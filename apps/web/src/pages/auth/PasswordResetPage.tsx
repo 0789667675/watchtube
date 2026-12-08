@@ -1,9 +1,12 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { ApertureLogo } from '../../components/brand/ApertureLogo';
-import { apiClient, getApiErrorMessage } from '../../api/apiClient';
+import { getApiErrorMessage } from '../../api/apiClient';
+import { authApi } from '../../auth/authApi';
+import { useAuth } from '../../auth/useAuth';
 
 export function PasswordResetPage() {
+  const { refresh } = useAuth();
   const [searchParams] = useSearchParams();
   const token = searchParams.get('token')?.trim() ?? '';
   const [email, setEmail] = useState('');
@@ -24,10 +27,11 @@ export function PasswordResetPage() {
     setMessage('');
     try {
       if (token) {
-        await apiClient.post('/api/v1/auth/password-reset/confirm', { token, password });
+        await authApi.confirmPasswordReset(token, password);
+        await refresh();
         setMessage('Password updated. Sign in again on all devices.');
       } else {
-        await apiClient.post('/api/v1/auth/password-reset/request', { email });
+        await authApi.requestPasswordReset(email);
         setMessage('If an account exists for that email, password reset instructions may be sent.');
       }
     } catch (requestError) {

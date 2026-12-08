@@ -67,7 +67,9 @@ export const requirePermission = (permission: Permission) => {
         {
           role: user.role,
           status: user.status,
-          permissions: user.adminPosition?.permissions ?? [],
+          permissions: user.role === 'MODERATOR'
+            ? user.moderatorProfile?.permissions ?? []
+            : user.adminPosition?.permissions ?? [],
           positionStatus: user.adminPosition?.status,
           moderatorStatus: user.moderatorProfile?.status,
         },

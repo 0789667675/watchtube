@@ -1,11 +1,12 @@
 import { useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
 import axios from 'axios';
-import { Link, useOutletContext } from 'react-router-dom';
+import { Link, useOutletContext, useSearchParams } from 'react-router-dom';
 import { UploadModal } from '../../components/studio/UploadModal';
 import { ChannelOnboardingModal } from '../../components/studio/ChannelOnboardingModal';
 import { SignInLink } from '../../components/account/SignInLink';
 import { apiClient, getApiErrorMessage } from '../../api/apiClient';
+import { StudioChannelSelect } from './StudioChannelSelect';
 import type { StudioChannel, StudioOutletContext } from './studioApi';
 
 interface OwnedVideo {
@@ -31,6 +32,7 @@ interface VideoListResult {
 
 export function ContentPage() {
   const { profile, addChannel } = useOutletContext<StudioOutletContext>();
+  const [searchParams, setSearchParams] = useSearchParams();
   const [selectedChannelId, setSelectedChannelId] = useState(profile.channels[0]?.id ?? '');
   const [selectedStatus, setSelectedStatus] = useState('');
   const [searchDraft, setSearchDraft] = useState('');
@@ -49,12 +51,30 @@ export function ContentPage() {
   const [uploadIsShort, setUploadIsShort] = useState(false);
   const [videoToEdit, setVideoToEdit] = useState<string | null>(null);
   const [isOnboardingOpen, setIsOnboardingOpen] = useState(profile.channels.length === 0);
+  const activeChannelId = profile.channels.some((channel) => channel.id === selectedChannelId)
+    ? selectedChannelId
+    : profile.channels[0]?.id ?? '';
+  const requestedUpload = searchParams.get('upload');
 
-  const requestKey = JSON.stringify([refreshKey, page, selectedChannelId, selectedStatus, search]);
+  useEffect(() => {
+    if (requestedUpload !== 'video' && requestedUpload !== 'short') return;
+    if (profile.channels.length > 0) {
+      setVideoToEdit(null);
+      setUploadIsShort(requestedUpload === 'short');
+      setIsUploadOpen(true);
+    }
+    setSearchParams((current) => {
+      const next = new URLSearchParams(current);
+      next.delete('upload');
+      return next;
+    }, { replace: true });
+  }, [profile.channels.length, requestedUpload, setSearchParams]);
+
+  const requestKey = JSON.stringify([refreshKey, page, activeChannelId, selectedStatus, search]);
   useEffect(() => {
     const controller = new AbortController();
     const params = new URLSearchParams({ page: String(page), limit: '20' });
-    if (selectedChannelId) params.set('channelId', selectedChannelId);
+    if (activeChannelId) params.set('channelId', activeChannelId);
     if (selectedStatus) params.set('status', selectedStatus);
     if (search) params.set('q', search);
     apiClient.get<{
@@ -81,7 +101,7 @@ export function ContentPage() {
         });
       });
     return () => controller.abort();
-  }, [refreshKey, page, selectedChannelId, selectedStatus, search, requestKey]);
+  }, [refreshKey, page, activeChannelId, selectedStatus, search, requestKey]);
 
   const isLoadingVideos = videoListResult.key !== requestKey || videoListResult.status === 'loading';
   const videos = videoListResult.key === requestKey ? videoListResult.videos : [];
@@ -112,14 +132,13 @@ export function ContentPage() {
     <section className="mx-auto max-w-[1500px] space-y-6">
       <header className="flex flex-wrap items-end justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-bold tracking-tight">Channel content</h1>
-          <p className="mt-1 text-sm text-text-muted">Manage uploads on your channel.</p>
+          <h1 className="text-2xl font-bold tracking-tight">My Videos</h1>
         </div>
         <div className="flex flex-wrap items-center gap-3">
           <button
             type="button"
             onClick={() => { setVideoToEdit(null); setUploadIsShort(false); setIsUploadOpen(true); }}
-            disabled={!selectedChannelId}
+            disabled={!activeChannelId}
             className="rounded-control bg-brand-action px-4 py-2 text-sm font-semibold text-brand-foreground transition hover:bg-brand-action-hover disabled:cursor-not-allowed disabled:opacity-50"
           >
             Upload video
@@ -127,7 +146,7 @@ export function ContentPage() {
           <button
             type="button"
             onClick={() => { setVideoToEdit(null); setUploadIsShort(true); setIsUploadOpen(true); }}
-            disabled={!selectedChannelId}
+            disabled={!activeChannelId}
             className="rounded-control border border-border px-4 py-2 text-sm font-semibold transition hover:bg-surface-hover disabled:cursor-not-allowed disabled:opacity-50"
           >
             Upload Short
@@ -156,6 +175,14 @@ export function ContentPage() {
           )}
         </div>
         <div className="flex flex-wrap items-end gap-3 border-b border-divider px-4 py-4 sm:px-5">
+          <StudioChannelSelect
+            channels={profile.channels}
+            value={activeChannelId}
+            onChange={(channelId) => {
+              setSelectedChannelId(channelId);
+              setPage(1);
+            }}
+          />
           <form onSubmit={applySearch} className="flex min-w-0 flex-1 flex-wrap items-end gap-2">
             <label htmlFor="studio-video-search" className="sr-only">Search video titles</label>
             <input
@@ -218,7 +245,7 @@ export function ContentPage() {
                   <button
                     type="button"
                     onClick={() => { setVideoToEdit(null); setUploadIsShort(false); setIsUploadOpen(true); }}
-                    disabled={!selectedChannelId}
+                    disabled={!activeChannelId}
                     className="mt-4 rounded-control bg-brand-action px-4 py-2 text-sm font-semibold text-brand-foreground hover:bg-brand-action-hover disabled:opacity-50"
                   >
                     Upload video
@@ -323,7 +350,7 @@ export function ContentPage() {
 
       <UploadModal
         isOpen={isUploadOpen}
-        channelId={selectedChannelId}
+        channelId={activeChannelId}
         initialVideoId={videoToEdit}
         initialIsShort={uploadIsShort}
         onClose={() => { setIsUploadOpen(false); setVideoToEdit(null); }}

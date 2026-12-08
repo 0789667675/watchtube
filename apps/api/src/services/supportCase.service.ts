@@ -15,6 +15,14 @@ export interface CreateSupportCaseInput {
   assignedPositionNumber?: number | null;
 }
 
+/**
+ * Escalated, resolved, and closed cases are Founder-controlled. Partner ADMINs may add
+ * context notes but cannot silently reassign or change the state of those cases.
+ */
+export function isCaseLockedForActor(status: string, role: string): boolean {
+  return role !== 'SUPER_ADMIN' && ['ESCALATED', 'RESOLVED', 'CLOSED'].includes(status);
+}
+
 export interface ListCasesOptions {
   status?: string;
   priority?: string;
@@ -216,13 +224,38 @@ export async function assignSupportCase(
     throw new Error('Support case not found.');
   }
 
+  if (isCaseLockedForActor(current.status, actor.role)) {
+    throw new Error('Only the SUPER_ADMIN can reassign an escalated, resolved, or closed case.');
+  }
+
   const newAdmin = await prisma.user.findUnique({
     where: { id: input.assignedAdminId },
-    select: { id: true, email: true, role: true },
+    select: {
+      id: true,
+      email: true,
+      role: true,
+      status: true,
+      adminPosition: {
+        select: { positionNumber: true, status: true },
+      },
+    },
   });
 
   if (!newAdmin || (newAdmin.role !== 'ADMIN' && newAdmin.role !== 'SUPER_ADMIN')) {
     throw new Error('Assigned user must be an ADMIN or SUPER_ADMIN.');
+  }
+  if (newAdmin.status === 'SUSPENDED' || newAdmin.status === 'RESTRICTED') {
+    throw new Error('Assigned user account is not active.');
+  }
+  if (newAdmin.role === 'ADMIN' && newAdmin.adminPosition?.status !== 'OCCUPIED') {
+    throw new Error('Assigned partner ADMIN must have an active Admin position.');
+  }
+  if (
+    input.assignedPositionNumber
+    && newAdmin.role === 'ADMIN'
+    && newAdmin.adminPosition?.positionNumber !== input.assignedPositionNumber
+  ) {
+    throw new Error('Assigned position number does not match the selected partner account.');
   }
 
   const previousAdminEmail = current.assignedAdmin?.email || 'Unassigned';
@@ -282,6 +315,14 @@ export async function updateSupportCaseStatus(
 
   if (!current) {
     throw new Error('Support case not found.');
+  }
+
+  if (isCaseLockedForActor(current.status, actor.role)) {
+    throw new Error('Only the SUPER_ADMIN can modify an escalated, resolved, or closed case.');
+  }
+
+  if (input.status === 'ESCALATED' && actor.role !== 'SUPER_ADMIN') {
+    throw new Error('Use the case escalation endpoint so escalation reason and audit context are recorded.');
   }
 
   const isResolving = input.status === 'RESOLVED' || input.status === 'CLOSED';
@@ -360,6 +401,13 @@ export async function escalateSupportCase(
 
   if (!current) {
     throw new Error('Support case not found.');
+  }
+
+  if (current.status === 'RESOLVED' || current.status === 'CLOSED') {
+    throw new Error('Resolved or closed cases must be reopened by the SUPER_ADMIN before escalation.');
+  }
+  if (current.status === 'ESCALATED') {
+    throw new Error('This case has already been escalated to the SUPER_ADMIN.');
   }
 
   const updated = await prisma.$transaction(async (tx) => {

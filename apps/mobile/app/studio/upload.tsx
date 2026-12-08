@@ -800,7 +800,7 @@ export default function StudioUploadScreen() {
                     <Text style={styles.hint}>
                       {formatLocked
                         ? 'Locked once upload begins'
-                        : 'Vertical 9:16 video under 3 minutes'}
+                        : 'Short · 9:16 · 3-minute maximum'}
                     </Text>
                   </View>
                   <Switch
@@ -1082,7 +1082,7 @@ const styles = StyleSheet.create({
     backgroundColor: colors.surface,
   },
   checkboxChecked: { backgroundColor: colors.accent, borderColor: colors.accent },
-  checkmark: { color: '#fff', fontSize: 14, fontWeight: '900' },
+  checkmark: { color: colors.onAccent, fontSize: 14, fontWeight: '900' },
   checkboxLabel: { flex: 1, color: colors.text, fontSize: 13, lineHeight: 18 },
   card: { padding: 20, gap: 16 },
   statusSuccess: { color: colors.success, fontSize: 14, fontWeight: '600' },

@@ -20,7 +20,7 @@ interface ThemeProviderProps {
 
 export function ThemeProvider({ children }: ThemeProviderProps) {
   const [theme, setTheme] = useState<Theme>(() =>
-    document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light',
+    document.documentElement.dataset.theme === 'light' ? 'light' : 'dark',
   );
   const [hasUserPreference, setHasUserPreference] = useState(
     () => document.documentElement.dataset.themePreference === 'user',

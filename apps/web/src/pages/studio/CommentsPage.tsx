@@ -5,6 +5,7 @@ import { MessageSquareText, Trash2 } from 'lucide-react';
 import { apiClient, getApiErrorMessage } from '../../api/apiClient';
 import { SignInLink } from '../../components/account/SignInLink';
 import { isStudioCommentPage } from './studioApi';
+import { StudioChannelSelect } from './StudioChannelSelect';
 import type { StudioCommentPage, StudioOutletContext } from './studioApi';
 
 type CommentRequestResult =
@@ -24,7 +25,7 @@ function isCommentDeletion(value: unknown, commentId: string): boolean {
 
 export function CommentsPage() {
   const { profile } = useOutletContext<StudioOutletContext>();
-  const [selectedChannelId] = useState(profile.channels[0]?.id ?? '');
+  const [selectedChannelId, setSelectedChannelId] = useState(profile.channels[0]?.id ?? '');
   const [page, setPage] = useState(1);
   const [searchInput, setSearchInput] = useState('');
   const [search, setSearch] = useState('');
@@ -139,18 +140,23 @@ export function CommentsPage() {
     );
   }
 
-  const selectedChannel = profile.channels.find((channel) => channel.id === selectedChannelId);
-
   return (
     <section className="mx-auto max-w-5xl space-y-6">
       <header className="flex flex-wrap items-end justify-between gap-4">
         <div>
           <h1 className="text-2xl font-bold tracking-tight">Comments</h1>
-          <p className="mt-1 text-sm text-text-muted">Review and moderate comments on videos you own.</p>
         </div>
-        {selectedChannel ? (
-          <p className="text-sm font-medium text-text-muted">{selectedChannel.name}</p>
-        ) : null}
+        <StudioChannelSelect
+          channels={profile.channels}
+          value={selectedChannelId}
+          onChange={(channelId) => {
+            setSelectedChannelId(channelId);
+            setPage(1);
+            setActionError('');
+            setNotice('');
+          }}
+          disabled={Boolean(deletingCommentId)}
+        />
       </header>
 
       <form onSubmit={applySearch} className="flex flex-col gap-2 sm:flex-row">
@@ -223,9 +229,7 @@ export function CommentsPage() {
         ) : currentResult.data.comments.length === 0 ? (
           <div className="p-8 text-center">
             <h3 className="font-semibold">{search ? 'No matching comments' : 'No comments yet'}</h3>
-            <p className="mt-1 text-sm text-text-muted">
-              {search ? 'Try another search term.' : 'Comments on your channel videos will appear here.'}
-            </p>
+            {search && <p className="mt-1 text-sm text-text-muted">Try another search term.</p>}
           </div>
         ) : (
           <div className="divide-y divide-divider">

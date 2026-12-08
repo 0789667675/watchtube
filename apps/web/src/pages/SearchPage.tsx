@@ -130,27 +130,29 @@ export function SearchContent({
             )}
           </section>
 
-          <nav aria-label="Search result pages" className="flex items-center justify-center gap-3">
-            {page > 1 && (
-              <button
-                type="button"
-                onClick={() => onPageChange(page - 1)}
-                className="min-h-11 rounded-control border border-border px-4 py-2 text-sm font-semibold"
-              >
-                Previous
-              </button>
-            )}
-            <span className="text-sm text-text-muted">Page {page}</span>
-            {hasMore && (
-              <button
-                type="button"
-                onClick={() => onPageChange(page + 1)}
-                className="min-h-11 rounded-control border border-border px-4 py-2 text-sm font-semibold"
-              >
-                Next
-              </button>
-            )}
-          </nav>
+          {(page > 1 || hasMore) && (
+            <nav aria-label="Search result pages" className="flex items-center justify-center gap-3">
+              {page > 1 && (
+                <button
+                  type="button"
+                  onClick={() => onPageChange(page - 1)}
+                  className="min-h-11 rounded-control border border-border px-4 py-2 text-sm font-semibold"
+                >
+                  Previous
+                </button>
+              )}
+              <span className="text-sm text-text-muted">Page {page}</span>
+              {hasMore && (
+                <button
+                  type="button"
+                  onClick={() => onPageChange(page + 1)}
+                  className="min-h-11 rounded-control border border-border px-4 py-2 text-sm font-semibold"
+                >
+                  Next
+                </button>
+              )}
+            </nav>
+          )}
         </div>
       )}
     </section>

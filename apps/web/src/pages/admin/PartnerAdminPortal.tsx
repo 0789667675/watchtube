@@ -13,10 +13,13 @@ import {
   Scale,
   Shield,
   ExternalLink,
+  Home,
+  LogOut,
   RefreshCw,
 } from 'lucide-react';
 import { ApertureLogo } from '../../components/brand/ApertureLogo';
 import { ThemeToggle } from '../../components/theme/ThemeToggle';
+import { ADMIN_ROUTES } from '../../config/adminRoutes';
 
 // Subcomponents
 import { CreatorOperationalLookup } from './components/CreatorOperationalLookup';
@@ -36,7 +39,7 @@ type AdminTab =
   | 'MY_ACCOUNT'; // Section 9
 
 export const PartnerAdminPortal: React.FC = () => {
-  const { state } = useAuth();
+  const { state, logout } = useAuth();
   const user = state.status === 'authenticated' ? state.user : null;
   const isSuperAdmin = user?.role === 'SUPER_ADMIN';
 
@@ -48,9 +51,11 @@ export const PartnerAdminPortal: React.FC = () => {
   const [isLoading, setIsLoading] = useState(false);
   const [loadError, setLoadError] = useState('');
   const [actionError, setActionError] = useState('');
+  const [actionNotice, setActionNotice] = useState('');
   const [pendingAction, setPendingAction] = useState<string | null>(null);
   const [reviewNotes, setReviewNotes] = useState<Record<string, string>>({});
   const [refreshKey, setRefreshKey] = useState(0);
+  const [overviewState, setOverviewState] = useState<'loading' | 'ready' | 'error'>('loading');
 
   // Overview metrics
   const [overviewStats, setOverviewStats] = useState<{
@@ -64,6 +69,7 @@ export const PartnerAdminPortal: React.FC = () => {
     const fetchQueues = async () => {
       setIsLoading(true);
       setLoadError('');
+      if (activeTab === 'OPERATIONAL_OVERVIEW') setOverviewState('loading');
       try {
         if (activeTab === 'OPERATIONAL_OVERVIEW') {
           const [casesRes, wtppRes, reportsRes] = await Promise.all([
@@ -77,6 +83,7 @@ export const PartnerAdminPortal: React.FC = () => {
               pendingWtpp: wtppRes.data?.length ?? 0,
               openReports: reportsRes.data?.length ?? 0,
             });
+            setOverviewState('ready');
           }
         } else if (activeTab === 'WTP_REVIEWS') {
           const res = await apiClient.get('/api/v1/admin/wtpp/applications');
@@ -94,7 +101,10 @@ export const PartnerAdminPortal: React.FC = () => {
           if (isCurrent) setMyActivityLogs(res.data.logs || []);
         }
       } catch {
-        if (isCurrent) setLoadError('Unable to load queue data. Please try again.');
+        if (isCurrent) {
+          setLoadError('Unable to load queue data. Please try again.');
+          if (activeTab === 'OPERATIONAL_OVERVIEW') setOverviewState('error');
+        }
       } finally {
         if (isCurrent) setIsLoading(false);
       }
@@ -115,40 +125,57 @@ export const PartnerAdminPortal: React.FC = () => {
 
     setPendingAction(id);
     setActionError('');
+    setActionNotice('');
     try {
-      await apiClient.post(`/api/v1/admin/wtpp/applications/${id}/review`, {
-        decision,
-        reviewerNotes: notes || undefined,
+      await apiClient.patch(`/api/v1/admin/wtpp/applications/${id}`, {
+        status: decision,
+        ...(notes ? { reviewerNotes: notes } : {}),
       });
+      setReviewNotes((current) => {
+        const next = { ...current };
+        delete next[id];
+        return next;
+      });
+      setActionNotice(
+        decision === 'APPROVED'
+          ? 'Application approved. The creator will see the updated status.'
+          : 'Application rejected. The reviewer note was saved for the creator.',
+      );
       setRefreshKey((key) => key + 1);
-    } catch {
-      setActionError('Failed to review application. Please try again.');
+    } catch (error: any) {
+      setActionError(error?.response?.data?.error || 'Failed to review application. Please try again.');
     } finally {
       setPendingAction(null);
     }
   };
 
   const handleDismissReport = async (reportId: string) => {
+    if (!window.confirm('Dismiss this community report without further action?')) return;
     setPendingAction(reportId);
     setActionError('');
+    setActionNotice('');
     try {
-      await apiClient.post(`/api/v1/admin/reports/${reportId}/dismiss`);
+      await apiClient.patch(`/api/v1/admin/reports/${reportId}`, { status: 'DISMISSED' });
+      setActionNotice('Report dismissed.');
       setRefreshKey((k) => k + 1);
-    } catch {
-      setActionError('Failed to dismiss report.');
+    } catch (error: any) {
+      setActionError(error?.response?.data?.error || 'Failed to dismiss report.');
     } finally {
       setPendingAction(null);
     }
   };
 
   const handleActionReport = async (reportId: string) => {
+    if (!window.confirm('Mark this report as action taken? This records a moderation outcome.')) return;
     setPendingAction(reportId);
     setActionError('');
+    setActionNotice('');
     try {
-      await apiClient.post(`/api/v1/admin/reports/${reportId}/action`);
+      await apiClient.patch(`/api/v1/admin/reports/${reportId}`, { status: 'ACTION_TAKEN' });
+      setActionNotice('Report marked as action taken.');
       setRefreshKey((k) => k + 1);
-    } catch {
-      setActionError('Failed to mark report actioned.');
+    } catch (error: any) {
+      setActionError(error?.response?.data?.error || 'Failed to mark report actioned.');
     } finally {
       setPendingAction(null);
     }
@@ -182,7 +209,9 @@ export const PartnerAdminPortal: React.FC = () => {
       <header className="border-b border-border-light dark:border-border-dark bg-surface-raised px-6 py-4 sticky top-0 z-30">
         <div className="max-w-7xl mx-auto flex flex-col md:flex-row md:items-center justify-between gap-4">
           <div className="flex items-center gap-3">
-            <ApertureLogo className="w-7 h-7 text-brand-primary" />
+            <Link to="/" aria-label="WatchTube home" className="shrink-0">
+              <ApertureLogo className="w-7 h-7 text-brand-primary" />
+            </Link>
             <div>
               <div className="flex items-center gap-2">
                 <h1 className="text-base font-bold tracking-tight text-text-primary">
@@ -191,7 +220,7 @@ export const PartnerAdminPortal: React.FC = () => {
                 <span className="px-2 py-0.5 rounded-full text-xs font-bold bg-blue-500/10 text-blue-600 dark:text-blue-400 border border-blue-500/20">
                   {user?.role === 'SUPER_ADMIN'
                     ? 'SUPER_ADMIN (Executive View)'
-                    : `ADMIN (Position #${user?.positionNumber ?? 'Partner'})`}
+                    : `ADMIN (Position #${user?.positionNumber ?? '—'})`}
                 </span>
               </div>
               <p className="text-xs text-text-muted">
@@ -203,13 +232,26 @@ export const PartnerAdminPortal: React.FC = () => {
           <div className="flex items-center gap-3">
             {isSuperAdmin && (
               <Link
-                to="/x7K2mN9pQ4vL8sR3wZ6cT1yH"
+                to={ADMIN_ROUTES.FOUNDER_PORTAL}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-control border border-amber-500/30 bg-amber-500/10 hover:bg-amber-500/20 text-amber-700 dark:text-amber-300 transition-colors"
               >
                 <ExternalLink className="w-3.5 h-3.5" /> Return to Founder Portal
               </Link>
             )}
+            <Link
+              to="/"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-control border border-border-light dark:border-border-dark bg-surface-raised hover:bg-surface-subtle text-text-primary transition-colors"
+            >
+              <Home className="w-3.5 h-3.5" /> Home
+            </Link>
             <ThemeToggle />
+            <button
+              type="button"
+              onClick={() => void logout()}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-control border border-red-500/30 bg-red-500/10 text-red-600 dark:text-red-300 hover:bg-red-500/20 transition-colors"
+            >
+              <LogOut className="w-3.5 h-3.5" /> Sign out
+            </button>
           </div>
         </div>
       </header>
@@ -219,32 +261,32 @@ export const PartnerAdminPortal: React.FC = () => {
         {/* 9-Section Navigation Bar */}
         <div className="rounded-card border border-border-light dark:border-border-dark bg-surface-raised p-2 shadow-sm overflow-x-auto">
           <div className="flex items-center gap-1.5 min-w-max">
-            <button onClick={() => setActiveTab('OPERATIONAL_OVERVIEW')} className={tabClass('OPERATIONAL_OVERVIEW')}>
-              <LayoutDashboard className="w-3.5 h-3.5" /> 1. Operational Overview
+            <button type="button" aria-pressed={activeTab === 'OPERATIONAL_OVERVIEW'} onClick={() => setActiveTab('OPERATIONAL_OVERVIEW')} className={tabClass('OPERATIONAL_OVERVIEW')}>
+              <LayoutDashboard className="w-3.5 h-3.5" /> Operational Overview
             </button>
-            <button onClick={() => setActiveTab('CREATOR_SUPPORT_OPS')} className={tabClass('CREATOR_SUPPORT_OPS')}>
-              <LifeBuoy className="w-3.5 h-3.5" /> 2. Creator Support Operations
+            <button type="button" aria-pressed={activeTab === 'CREATOR_SUPPORT_OPS'} onClick={() => setActiveTab('CREATOR_SUPPORT_OPS')} className={tabClass('CREATOR_SUPPORT_OPS')}>
+              <LifeBuoy className="w-3.5 h-3.5" /> Creator Support Operations
             </button>
-            <button onClick={() => setActiveTab('WTP_REVIEWS')} className={tabClass('WTP_REVIEWS')}>
-              <FileCheck2 className="w-3.5 h-3.5" /> 3. WTP Application Reviews
+            <button type="button" aria-pressed={activeTab === 'WTP_REVIEWS'} onClick={() => setActiveTab('WTP_REVIEWS')} className={tabClass('WTP_REVIEWS')}>
+              <FileCheck2 className="w-3.5 h-3.5" /> WTP Application Reviews
             </button>
-            <button onClick={() => setActiveTab('COMMUNITY_OPS')} className={tabClass('COMMUNITY_OPS')}>
-              <Scale className="w-3.5 h-3.5" /> 4. Community &amp; Content Operations
+            <button type="button" aria-pressed={activeTab === 'COMMUNITY_OPS'} onClick={() => setActiveTab('COMMUNITY_OPS')} className={tabClass('COMMUNITY_OPS')}>
+              <Scale className="w-3.5 h-3.5" /> Community &amp; Content Operations
             </button>
-            <button onClick={() => setActiveTab('MY_TASKS')} className={tabClass('MY_TASKS')}>
-              <UserCheck className="w-3.5 h-3.5" /> 5. My Assigned Tasks
+            <button type="button" aria-pressed={activeTab === 'MY_TASKS'} onClick={() => setActiveTab('MY_TASKS')} className={tabClass('MY_TASKS')}>
+              <UserCheck className="w-3.5 h-3.5" /> My Assigned Tasks
             </button>
-            <button onClick={() => setActiveTab('ESCALATIONS_TO_FOUNDER')} className={tabClass('ESCALATIONS_TO_FOUNDER')}>
-              <AlertTriangle className="w-3.5 h-3.5 text-purple-400" /> 6. Escalations to Founder
+            <button type="button" aria-pressed={activeTab === 'ESCALATIONS_TO_FOUNDER'} onClick={() => setActiveTab('ESCALATIONS_TO_FOUNDER')} className={tabClass('ESCALATIONS_TO_FOUNDER')}>
+              <AlertTriangle className="w-3.5 h-3.5 text-purple-400" /> Escalations to Founder
             </button>
-            <button onClick={() => setActiveTab('NOTIFICATIONS')} className={tabClass('NOTIFICATIONS')}>
-              <Bell className="w-3.5 h-3.5" /> 7. Operational Notifications
+            <button type="button" aria-pressed={activeTab === 'NOTIFICATIONS'} onClick={() => setActiveTab('NOTIFICATIONS')} className={tabClass('NOTIFICATIONS')}>
+              <Bell className="w-3.5 h-3.5" /> Operational Notifications
             </button>
-            <button onClick={() => setActiveTab('MY_ACTIVITY')} className={tabClass('MY_ACTIVITY')}>
-              <ScrollText className="w-3.5 h-3.5" /> 8. My Activity History
+            <button type="button" aria-pressed={activeTab === 'MY_ACTIVITY'} onClick={() => setActiveTab('MY_ACTIVITY')} className={tabClass('MY_ACTIVITY')}>
+              <ScrollText className="w-3.5 h-3.5" /> My Activity History
             </button>
-            <button onClick={() => setActiveTab('MY_ACCOUNT')} className={tabClass('MY_ACCOUNT')}>
-              <Shield className="w-3.5 h-3.5" /> 9. My Account &amp; Security
+            <button type="button" aria-pressed={activeTab === 'MY_ACCOUNT'} onClick={() => setActiveTab('MY_ACCOUNT')} className={tabClass('MY_ACCOUNT')}>
+              <Shield className="w-3.5 h-3.5" /> My Account &amp; Security
             </button>
           </div>
         </div>
@@ -252,8 +294,14 @@ export const PartnerAdminPortal: React.FC = () => {
         {/* Tab Panel Viewports */}
         <div className="rounded-card border border-border-light dark:border-border-dark bg-surface-raised p-6 shadow-sm">
           {loadError && (
-            <div className="mb-4 p-3 rounded bg-red-500/10 border border-red-500/20 text-red-600 text-xs">
+            <div role="alert" className="mb-4 p-3 rounded bg-red-500/10 border border-red-500/20 text-red-600 text-xs">
               {loadError}
+            </div>
+          )}
+
+          {actionNotice && (
+            <div role="status" className="mb-4 p-3 rounded bg-emerald-500/10 border border-emerald-500/20 text-emerald-700 dark:text-emerald-300 text-xs">
+              {actionNotice}
             </div>
           )}
 
@@ -264,7 +312,7 @@ export const PartnerAdminPortal: React.FC = () => {
                 <div>
                   <h2 className="text-lg font-bold text-text-primary">Admin Operational Dashboard</h2>
                   <p className="text-sm text-text-muted mt-1">
-                    Welcome, {user?.email || 'Partner Administrator'}. Both partner administrators collaborate on creator support and platform health.
+                    Welcome, {user?.email || 'Partner Administrator'}. All three partner administrator positions collaborate on creator support and platform health.
                   </p>
                 </div>
                 <button
@@ -284,68 +332,79 @@ export const PartnerAdminPortal: React.FC = () => {
                   </div>
                   <div>
                     <div className="font-bold text-text-primary text-sm">
-                      Active Shift: Admin Position #{user?.positionNumber ?? '1'}
+                      Active Shift: Admin Position #{user?.positionNumber ?? '—'}
                     </div>
                     <div className="text-xs text-text-muted">
-                      Assignment: {user?.assignment || 'Creator Support & Onboarding Lead'}
+                      Assignment: {user?.assignment || 'No assignment recorded'}
                     </div>
                   </div>
                 </div>
                 <div className="text-xs text-text-secondary bg-surface-raised px-3 py-1.5 rounded-control border border-border-light dark:border-border-dark">
-                  Shared creator support enabled for both partner administrators.
+                  Shared creator support across all three partner administrator positions.
                 </div>
               </div>
 
               {/* Triage Overview Grid */}
               <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-                <div
+                <button
+                  type="button"
                   onClick={() => setActiveTab('MY_TASKS')}
-                  className="p-5 rounded-card border border-border-light dark:border-border-dark bg-surface-raised hover:border-brand-primary cursor-pointer transition-colors space-y-2"
+                  className="p-5 rounded-card border border-border-light dark:border-border-dark bg-surface-raised hover:border-brand-primary text-left transition-colors space-y-2"
                 >
-                  <div className="text-xs font-semibold text-text-secondary uppercase tracking-wider flex items-center justify-between">
+                  <span className="text-xs font-semibold text-text-secondary uppercase tracking-wider flex items-center justify-between">
                     <span>Open Support Cases</span>
                     <LifeBuoy className="w-4 h-4 text-brand-primary" />
-                  </div>
-                  <div className="text-3xl font-bold text-text-primary">
-                    {overviewStats.openCases}
-                  </div>
-                  <div className="text-xs text-text-muted">
+                  </span>
+                  <span className="block text-3xl font-bold text-text-primary tabular-nums">
+                    {overviewState === 'loading' ? '…' : overviewState === 'error' ? '—' : overviewStats.openCases}
+                  </span>
+                  <span className="block text-xs text-text-muted">
                     Creators awaiting operational response or technical guidance
-                  </div>
-                </div>
+                  </span>
+                </button>
 
-                <div
+                <button
+                  type="button"
                   onClick={() => setActiveTab('WTP_REVIEWS')}
-                  className="p-5 rounded-card border border-border-light dark:border-border-dark bg-surface-raised hover:border-brand-primary cursor-pointer transition-colors space-y-2"
+                  className="p-5 rounded-card border border-border-light dark:border-border-dark bg-surface-raised hover:border-brand-primary text-left transition-colors space-y-2"
                 >
-                  <div className="text-xs font-semibold text-text-secondary uppercase tracking-wider flex items-center justify-between">
+                  <span className="text-xs font-semibold text-text-secondary uppercase tracking-wider flex items-center justify-between">
                     <span>Pending WTP Applications</span>
                     <FileCheck2 className="w-4 h-4 text-purple-500" />
-                  </div>
-                  <div className="text-3xl font-bold text-text-primary">
-                    {overviewStats.pendingWtpp}
-                  </div>
-                  <div className="text-xs text-text-muted">
+                  </span>
+                  <span className="block text-3xl font-bold text-text-primary tabular-nums">
+                    {overviewState === 'loading' ? '…' : overviewState === 'error' ? '—' : overviewStats.pendingWtpp}
+                  </span>
+                  <span className="block text-xs text-text-muted">
                     Monetization program applications awaiting review
-                  </div>
-                </div>
+                  </span>
+                </button>
 
-                <div
+                <button
+                  type="button"
                   onClick={() => setActiveTab('COMMUNITY_OPS')}
-                  className="p-5 rounded-card border border-border-light dark:border-border-dark bg-surface-raised hover:border-brand-primary cursor-pointer transition-colors space-y-2"
+                  className="p-5 rounded-card border border-border-light dark:border-border-dark bg-surface-raised hover:border-brand-primary text-left transition-colors space-y-2"
                 >
-                  <div className="text-xs font-semibold text-text-secondary uppercase tracking-wider flex items-center justify-between">
+                  <span className="text-xs font-semibold text-text-secondary uppercase tracking-wider flex items-center justify-between">
                     <span>Community Reports</span>
                     <Scale className="w-4 h-4 text-amber-500" />
-                  </div>
-                  <div className="text-3xl font-bold text-text-primary">
-                    {overviewStats.openReports}
-                  </div>
-                  <div className="text-xs text-text-muted">
+                  </span>
+                  <span className="block text-3xl font-bold text-text-primary tabular-nums">
+                    {overviewState === 'loading' ? '…' : overviewState === 'error' ? '—' : overviewStats.openReports}
+                  </span>
+                  <span className="block text-xs text-text-muted">
                     Flagged videos, comments, and community guideline reports
-                  </div>
-                </div>
+                  </span>
+                </button>
               </div>
+              {overviewState === 'loading' && (
+                <p role="status" className="text-xs text-text-muted">Loading current queue totals…</p>
+              )}
+              {overviewState === 'error' && (
+                <p role="alert" className="text-xs text-red-600 dark:text-red-400">
+                  Queue totals could not be loaded. Use Refresh Queues to retry.
+                </p>
+              )}
             </div>
           )}
 
@@ -369,8 +428,10 @@ export const PartnerAdminPortal: React.FC = () => {
                   </p>
                 </div>
                 <button
+                  type="button"
                   onClick={() => setRefreshKey((k) => k + 1)}
-                  className="text-xs px-3 py-1.5 rounded border border-border-light dark:border-border-dark bg-surface-raised"
+                  disabled={isLoading}
+                  className="text-xs px-3 py-1.5 rounded border border-border-light dark:border-border-dark bg-surface-raised disabled:opacity-50"
                 >
                   Refresh Queue
                 </button>
@@ -382,7 +443,9 @@ export const PartnerAdminPortal: React.FC = () => {
                 </div>
               )}
 
-              {wtpp.map((app) => (
+              {isLoading ? (
+                <p role="status" className="py-8 text-center text-xs text-text-muted">Loading review queue…</p>
+              ) : wtpp.map((app) => (
                 <div
                   key={app.id}
                   className="p-4 rounded-card border border-border-light dark:border-border-dark bg-surface-raised flex flex-col md:flex-row md:items-center justify-between gap-4"
@@ -442,7 +505,9 @@ export const PartnerAdminPortal: React.FC = () => {
                 </div>
               )}
 
-              {reports.map((r) => (
+              {isLoading ? (
+                <p role="status" className="py-8 text-center text-xs text-text-muted">Loading community reports…</p>
+              ) : reports.map((r) => (
                 <div
                   key={r.id}
                   className="p-4 rounded-card border border-border-light dark:border-border-dark bg-surface-raised flex items-center justify-between gap-4"
@@ -491,7 +556,9 @@ export const PartnerAdminPortal: React.FC = () => {
             <div className="space-y-4">
               <h2 className="text-lg font-bold text-text-primary">Operational Notifications</h2>
               <div className="space-y-2">
-                {notifications.map((n) => (
+                {isLoading ? (
+                  <p role="status" className="py-8 text-center text-xs text-text-muted">Loading notifications…</p>
+                ) : notifications.map((n) => (
                   <div
                     key={n.id}
                     className="p-3 rounded-card border border-border-light dark:border-border-dark bg-surface-raised text-xs space-y-1"
@@ -501,7 +568,7 @@ export const PartnerAdminPortal: React.FC = () => {
                     <div className="text-[10px] text-text-muted">{new Date(n.createdAt).toLocaleString()}</div>
                   </div>
                 ))}
-                {notifications.length === 0 && (
+                {!isLoading && notifications.length === 0 && (
                   <div className="text-xs text-text-muted italic py-8 text-center">
                     No operational notifications at this time.
                   </div>
@@ -525,7 +592,13 @@ export const PartnerAdminPortal: React.FC = () => {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-border-light dark:divide-border-dark text-xs">
-                    {myActivityLogs.map((log) => (
+                    {isLoading ? (
+                      <tr>
+                        <td colSpan={4} className="px-4 py-8 text-center text-text-muted">
+                          Loading activity history…
+                        </td>
+                      </tr>
+                    ) : myActivityLogs.map((log) => (
                       <tr key={log.id}>
                         <td className="px-4 py-3 text-text-muted">{new Date(log.createdAt).toLocaleString()}</td>
                         <td className="px-4 py-3 font-semibold text-text-primary">{log.action}</td>
@@ -537,7 +610,7 @@ export const PartnerAdminPortal: React.FC = () => {
                         </td>
                       </tr>
                     ))}
-                    {myActivityLogs.length === 0 && (
+                    {!isLoading && myActivityLogs.length === 0 && (
                       <tr>
                         <td colSpan={4} className="px-4 py-8 text-center text-text-muted italic">
                           No operational actions recorded yet for this session.

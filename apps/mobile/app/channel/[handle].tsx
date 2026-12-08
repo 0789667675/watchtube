@@ -243,7 +243,6 @@ export default function ChannelProfileScreen() {
         empty={
           <EmptyState
             title="No uploads yet"
-            message="This channel hasn't published any public videos."
           />
         }
         refreshing={isLoading}

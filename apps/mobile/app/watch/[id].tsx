@@ -745,7 +745,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 16,
     marginTop: 14,
   },
-  playerRetryText: { color: colors.text, fontSize: 14, fontWeight: '700' },
+  playerRetryText: { color: colors.onAccent, fontSize: 14, fontWeight: '700' },
   playerControlsBar: {
     flexDirection: 'row',
     flexWrap: 'wrap',

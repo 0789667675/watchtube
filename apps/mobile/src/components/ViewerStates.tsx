@@ -10,11 +10,11 @@ export function LoadingState({ label = 'Loading WatchTube…' }: { label?: strin
   );
 }
 
-export function EmptyState({ title, message }: { title: string; message: string }) {
+export function EmptyState({ title, message }: { title: string; message?: string }) {
   return (
     <View style={styles.state}>
       <Text style={styles.title}>{title}</Text>
-      <Text style={styles.message}>{message}</Text>
+      {message ? <Text style={styles.message}>{message}</Text> : null}
     </View>
   );
 }
@@ -93,7 +93,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 18,
     marginTop: 4,
   },
-  retryText: { color: colors.text, fontSize: 14, fontWeight: '700' },
+  retryText: { color: colors.onAccent, fontSize: 14, fontWeight: '700' },
   button: {
     minHeight: 44,
     justifyContent: 'center',
@@ -103,7 +103,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 16,
   },
   secondaryButton: { backgroundColor: colors.surfaceRaised, borderWidth: 1, borderColor: colors.border },
-  buttonText: { color: colors.text, fontSize: 14, fontWeight: '700' },
+  buttonText: { color: colors.onAccent, fontSize: 14, fontWeight: '700' },
   secondaryText: { color: colors.text },
   buttonMuted: { opacity: 0.65 },
   pressed: { opacity: 0.75 },

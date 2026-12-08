@@ -75,12 +75,18 @@ async function startTestApp(user: { id: string; role: string; permissions?: stri
     res.status(200).json({ ok: true, scope: 'financial_intelligence' });
   });
 
-  // Admin Management routes (requireSuperAdmin for mutations, requireAdmin for view)
-  adminRouter.get('/management/positions', requireAdmin, (_req, res) => {
+  // Admin Management routes (staff roster/mutations SUPER_ADMIN only, limited directory for admins)
+  adminRouter.get('/management/positions', requireSuperAdmin, (_req, res) => {
     res.status(200).json([
       { positionNumber: 1, status: 'VACANT' },
       { positionNumber: 2, status: 'VACANT' },
       { positionNumber: 3, status: 'VACANT' },
+    ]);
+  });
+
+  adminRouter.get('/management/directory', requireAdmin, (_req, res) => {
+    res.status(200).json([
+      { positionNumber: 1, userId: 'admin-1', assignment: 'Creator Support' },
     ]);
   });
 
@@ -175,10 +181,15 @@ describe('Company Administration & Ownership Protection HTTP Endpoints', () => {
     assert.equal(res.status, 403);
   });
 
-  it('Ordinary ADMIN can access operational routes and view positions', async () => {
+  it('Ordinary ADMIN can access operational routes and the limited assignment directory', async () => {
     const baseUrl = await startTestApp({ id: 'admin-1', role: 'ADMIN' });
     const resPositions = await fetch(`${baseUrl}/api/v1/admin/management/positions`);
-    assert.equal(resPositions.status, 200);
+    assert.equal(resPositions.status, 403);
+
+    const resDirectory = await fetch(`${baseUrl}/api/v1/admin/management/directory`);
+    assert.equal(resDirectory.status, 200);
+    const directory = await resDirectory.json() as Array<Record<string, unknown>>;
+    assert.deepEqual(Object.keys(directory[0]).sort(), ['assignment', 'positionNumber', 'userId']);
 
     const resCases = await fetch(`${baseUrl}/api/v1/admin/cases`);
     assert.equal(resCases.status, 200);
@@ -237,6 +248,9 @@ describe('Company Administration & Ownership Protection HTTP Endpoints', () => {
       body: JSON.stringify({ email: 'new@partner.com', positionNumber: 2, assignment: 'Support' }),
     });
     assert.equal(resInvite.status, 201);
+
+    const resPositions = await fetch(`${baseUrl}/api/v1/admin/management/positions`);
+    assert.equal(resPositions.status, 200);
 
     const resSessionRevoke = await fetch(`${baseUrl}/api/v1/admin/management/positions/1/sessions/revoke`, {
       method: 'POST',

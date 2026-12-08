@@ -34,17 +34,17 @@ export const MyAccountSecurity: React.FC = () => {
               </h3>
               <div className="text-xs text-text-muted font-mono">{user?.email}</div>
               <div className="text-xs text-text-secondary font-medium mt-0.5">
-                Assignment: {user?.assignment || 'Creator Support & Platform Operations'}
+                Assignment: {user?.assignment || 'No assignment recorded'}
               </div>
             </div>
           </div>
 
           <div className="flex items-center gap-2">
             <span className="px-2.5 py-1 rounded-full text-xs font-bold bg-blue-500/10 text-blue-600 dark:text-blue-400 border border-blue-500/20">
-              Role: {user?.role || 'ADMIN'}
+              Role: {user?.role || '—'}
             </span>
             <span className="px-2.5 py-1 rounded-full text-xs font-semibold bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20">
-              Standing: {user?.status || 'GOOD_STANDING'}
+              Standing: {user?.status || '—'}
             </span>
           </div>
         </div>
@@ -52,29 +52,14 @@ export const MyAccountSecurity: React.FC = () => {
         {/* Granted Permissions List */}
         <div className="space-y-2">
           <h4 className="text-xs font-semibold text-text-secondary uppercase tracking-wider flex items-center gap-1.5">
-            <Key className="w-4 h-4 text-brand-primary" /> Active Operational Permissions
+            <Key className="w-4 h-4 text-brand-primary" /> Additional Operational Permissions
           </h4>
           <p className="text-xs text-text-muted">
-            The following capabilities are granted to your position for everyday creator support and operational maintenance:
+            Base creator-support permissions apply to every occupied partner position. The following
+            optional permissions are additionally granted to this account:
           </p>
           <div className="flex flex-wrap gap-2 pt-1">
-            {(user?.permissions && user.permissions.length > 0 ? user.permissions : [
-              'creator_support.view',
-              'creator_support.manage',
-              'creator_support.assign',
-              'creator_support.resolve',
-              'creators.view',
-              'creators.support',
-              'users.view',
-              'users.support',
-              'content.review',
-              'reports.view',
-              'reports.resolve',
-              'community.moderate',
-              'platform.view_health',
-              'audit.view_operational',
-              'approvals.create',
-            ]).map((perm) => (
+            {(user?.permissions ?? []).map((perm) => (
               <span
                 key={perm}
                 className="px-2.5 py-1 rounded text-xs font-mono bg-surface-subtle text-text-primary border border-border-light dark:border-border-dark flex items-center gap-1"
@@ -82,6 +67,11 @@ export const MyAccountSecurity: React.FC = () => {
                 <CheckCircle2 className="w-3 h-3 text-emerald-500" /> {perm}
               </span>
             ))}
+            {(user?.permissions ?? []).length === 0 && (
+              <span className="text-xs text-text-muted italic">
+                No optional permissions are assigned beyond the base operational set.
+              </span>
+            )}
           </div>
         </div>
       </div>

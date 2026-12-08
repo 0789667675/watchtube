@@ -1,7 +1,11 @@
 /**
  * WatchTube Platform Permissions Matrix
  *
- * Defines scoped, backend-enforced permissions for SUPER_ADMIN, ADMIN partners, and future MODERATORS.
+ * Defines scoped, backend-enforced permissions for SUPER_ADMIN, ADMIN partners, and MODERATORS.
+ *
+ * Financial authority is exclusive to the SUPER_ADMIN. Partner ADMINs receive a closed
+ * allowlist of operational permissions; they never inherit owner-only or financial scopes,
+ * wildcard grants, or permissions from an inactive position.
  */
 
 // Base permissions granted to all three ADMIN positions for everyday operational and creator-support work.
@@ -26,12 +30,12 @@ export const BASE_ADMIN_PERMISSIONS = [
   'tasks.manage',
 ] as const;
 
-// Additional permissions that can be individually granted to an ADMIN position by the SUPER_ADMIN.
-// Note: Financial intelligence, payout execution, payment secrets, and provider credentials are NEVER here.
+// Additional permissions that may be individually granted to an ADMIN position by the SUPER_ADMIN.
+// This is a closed allowlist. Financial intelligence, creator financial records, payout execution,
+// payment secrets, provider credentials, and staff-management scopes are NEVER listable here.
 export const CONFIGURABLE_ADMIN_PERMISSIONS = [
   'monetization.view',
   'subscriptions.view',
-  'finance.creator_support_view',
   'content.takedown',
   'community.manage_strikes',
   'users.suspend',
@@ -54,6 +58,7 @@ export const OWNER_ONLY_PERMISSIONS = [
   'finance.reconcile',
   'finance.settlements_manage',
   'finance.creator_financial_view',
+  'finance.creator_support_view',
   'payments.execute',
   'payments.configure',
   'payments.secrets.manage',
@@ -63,6 +68,11 @@ export const OWNER_ONLY_PERMISSIONS = [
   'security.manage_policies',
   'audit.view_all',
   'approvals.review',
+] as const;
+
+export const ADMIN_GRANTABLE_PERMISSIONS = [
+  ...BASE_ADMIN_PERMISSIONS,
+  ...CONFIGURABLE_ADMIN_PERMISSIONS,
 ] as const;
 
 export type Permission =
@@ -79,9 +89,43 @@ export interface PermissionCheckUser {
   moderatorStatus?: string;
 }
 
+const OWNER_ONLY_SET = new Set<string>(OWNER_ONLY_PERMISSIONS);
+const ADMIN_GRANTABLE_SET = new Set<string>(ADMIN_GRANTABLE_PERMISSIONS);
+const FINANCE_NAMESPACE = 'finance.';
+const PAYMENT_NAMESPACE = 'payments.';
+const OWNER_NAMESPACES = ['admins.', 'company.', 'security.', 'audit.view_all'];
+
+function targetsOwnerAuthority(permission: string): boolean {
+  return OWNER_ONLY_SET.has(permission)
+    || permission.startsWith(FINANCE_NAMESPACE)
+    || permission.startsWith(PAYMENT_NAMESPACE)
+    || OWNER_NAMESPACES.some((namespace) => (
+      namespace.endsWith('.') ? permission.startsWith(namespace) : permission === namespace
+    ))
+    || permission === '*';
+}
+
+/**
+ * Normalizes and validates the only permissions that may be stored for a partner ADMIN.
+ * Owner-only, financial, payment, wildcard, and unknown values are rejected.
+ */
+export function sanitizeAdminPermissions(requested: readonly string[]): string[] {
+  const permissions = [...new Set(requested.map((permission) => permission.trim()).filter(Boolean))];
+  const rejected = permissions.filter((permission) => (
+    !ADMIN_GRANTABLE_SET.has(permission) || targetsOwnerAuthority(permission)
+  ));
+  if (rejected.length > 0) {
+    throw new Error(`Unsupported or owner-only ADMIN permissions requested: ${rejected.join(', ')}`);
+  }
+  return permissions;
+}
+
 /**
  * Validates whether an authenticated user has the required permission.
  * Strictly enforces owner protection and account/position standing.
+ *
+ * Partner ADMIN authorization is fail-closed: an occupied AdminPosition, an allowlisted
+ * permission, and no owner/financial scope. Wildcards never grant access.
  */
 export function hasPermission(
   user: PermissionCheckUser,
@@ -94,25 +138,24 @@ export function hasPermission(
     return false;
   }
 
-  // Suspended admin positions cannot perform privileged operations
-  if (user.positionStatus === 'SUSPENDED') {
-    return false;
-  }
-
   // SUPER_ADMIN (CEO/Owner) has full, comprehensive authority across the entire platform
   if (user.role === 'SUPER_ADMIN') {
     return true;
   }
 
   // If the required permission is strictly owner-only, reject any non-SUPER_ADMIN
-  if ((OWNER_ONLY_PERMISSIONS as readonly string[]).includes(requiredPermission)) {
+  if (targetsOwnerAuthority(requiredPermission)) {
     return false;
   }
 
-  // ADMIN accounts receive base creator-support permissions and any assigned permissions
+  // ADMIN accounts receive base creator-support permissions and explicitly allowlisted permissions
   if (user.role === 'ADMIN') {
-    // If the Admin's position is not occupied (e.g. revoked, vacant, or suspended), deny all admin permissions
-    if (user.positionStatus && user.positionStatus !== 'OCCUPIED') {
+    // Missing, vacant, revoked, or suspended positions grant no administrative authority.
+    if (user.positionStatus !== 'OCCUPIED') {
+      return false;
+    }
+
+    if (!ADMIN_GRANTABLE_SET.has(requiredPermission)) {
       return false;
     }
 
@@ -120,25 +163,10 @@ export function hasPermission(
       return true;
     }
 
-    const assigned = user.permissions ?? [];
-    if (assigned.includes('*')) {
-      return true;
-    }
-
-    if (assigned.includes(requiredPermission)) {
-      return true;
-    }
-
-    // Check namespace wildcard, e.g. "creator_support.*" covers "creator_support.view"
-    const [namespace] = requiredPermission.split('.');
-    if (namespace && assigned.includes(`${namespace}.*`)) {
-      return true;
-    }
-
-    return false;
+    return (user.permissions ?? []).includes(requiredPermission);
   }
 
-  // Future MODERATORS: only explicit scoped permissions
+  // MODERATORS: only explicit scoped permissions from an active profile
   if (user.role === 'MODERATOR') {
     if (user.moderatorStatus !== 'ACTIVE') {
       return false;

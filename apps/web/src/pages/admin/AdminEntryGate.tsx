@@ -30,7 +30,7 @@ export const AdminEntryGate: React.FC = () => {
       <div className="min-h-screen bg-canvas-light dark:bg-canvas-obsidian flex items-center justify-center">
         <div className="flex flex-col items-center gap-3 text-text-muted">
           <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-brand-primary"></div>
-          <p className="text-sm">Verifying staff security credentials…</p>
+          <p className="text-sm">Checking staff access…</p>
         </div>
       </div>
     );
@@ -71,7 +71,7 @@ export const AdminEntryGate: React.FC = () => {
     <div className="min-h-screen bg-canvas-light dark:bg-canvas-obsidian flex items-center justify-center">
       <div className="flex flex-col items-center gap-3 text-text-muted">
         <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-brand-primary"></div>
-        <p className="text-sm">Routing to assigned operational portal…</p>
+        <p className="text-sm">Opening staff portal…</p>
       </div>
     </div>
   );

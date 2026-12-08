@@ -232,6 +232,26 @@ router.post('/:id/suspend', requirePermission('users.suspend'), async (req: Auth
       return res.status(403).json({ error: 'Super Administrator accounts cannot be suspended.' });
     }
 
+    // Invariant 2b: Only the SUPER_ADMIN may change the status of another staff account.
+    if (
+      (targetUser.role === 'ADMIN' || targetUser.role === 'MODERATOR')
+      && req.user?.role !== 'SUPER_ADMIN'
+    ) {
+      if (req.user?.id) {
+        await recordAuditEvent({
+          actorId: req.user.id,
+          actorRole: req.user.role,
+          action: 'STAFF_SUSPENSION_DENIED',
+          targetResource: 'USER',
+          targetId: id,
+          outcome: 'DENIED',
+          metadata: { reason, targetRole: targetUser.role, targetEmail: targetUser.email },
+          req,
+        });
+      }
+      return res.status(403).json({ error: 'Only the SUPER_ADMIN can change staff account status.' });
+    }
+
     // Invariant 3: Already suspended guard
     if (targetUser.status === 'SUSPENDED') {
       return res.status(400).json({ error: 'User account is already suspended.' });
@@ -309,6 +329,25 @@ router.post('/:id/reinstate', requirePermission('users.suspend'), async (req: Au
 
     if (targetUser.status !== 'SUSPENDED') {
       return res.status(400).json({ error: 'User account is not currently suspended.' });
+    }
+
+    if (
+      (targetUser.role === 'ADMIN' || targetUser.role === 'MODERATOR')
+      && req.user?.role !== 'SUPER_ADMIN'
+    ) {
+      if (req.user?.id) {
+        await recordAuditEvent({
+          actorId: req.user.id,
+          actorRole: req.user.role,
+          action: 'STAFF_REINSTATEMENT_DENIED',
+          targetResource: 'USER',
+          targetId: id,
+          outcome: 'DENIED',
+          metadata: { reason, targetRole: targetUser.role, targetEmail: targetUser.email },
+          req,
+        });
+      }
+      return res.status(403).json({ error: 'Only the SUPER_ADMIN can change staff account status.' });
     }
 
     await prisma.user.update({

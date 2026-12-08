@@ -28,14 +28,7 @@ export default function HomeScreen() {
 
   const header = (
     <>
-      <Text style={styles.heading}>Discover something great</Text>
-      <Text style={styles.subtitle}>
-        {mode === 'for-you'
-          ? 'Recommended videos curated for your taste.'
-          : mode === 'latest'
-            ? 'Latest public videos from WatchTube creators.'
-            : 'Recent public videos from channels you follow.'}
-      </Text>
+      <Text style={styles.heading}>Discover</Text>
       <View style={styles.filters}>
         {(['for-you', 'latest', 'subscriptions'] as const).map((nextMode) => (
           <Pressable
@@ -61,7 +54,7 @@ export default function HomeScreen() {
           <View style={styles.paddedHeader}>{header}</View>
           <View style={styles.center}>
             <Text style={styles.sectionTitle}>Your subscriptions</Text>
-            <EmptyState title="Sign in to see this feed" message="Videos from channels you follow will appear here." />
+            <EmptyState title="Sign in to see this feed" />
             <Pressable
               accessibilityRole="button"
               onPress={() => router.push('/account')}
@@ -89,8 +82,8 @@ export default function HomeScreen() {
             mode === 'for-you'
               ? <EmptyState title="No recommendations yet" message="Watch and react to videos to personalize your For You feed." />
               : mode === 'latest'
-                ? <EmptyState title="No videos yet" message="Public videos will appear here when creators publish them." />
-                : <EmptyState title="No subscription videos yet" message="New public uploads from channels you follow will appear here." />
+                ? <EmptyState title="No videos yet" />
+                : <EmptyState title="No subscription videos yet" />
           }
           refreshing={feed.isLoading}
           onRefresh={feed.retry}
@@ -109,7 +102,6 @@ const styles = StyleSheet.create({
   container: { flex: 1 },
   paddedHeader: { paddingHorizontal: 16 },
   heading: { color: colors.text, fontSize: 25, fontWeight: '800', marginTop: 16 },
-  subtitle: { color: colors.muted, fontSize: 14, lineHeight: 20, marginTop: 6 },
   sectionTitle: { color: colors.text, fontSize: 20, fontWeight: '700', textAlign: 'center' },
   filters: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 18, marginBottom: 16 },
   filter: {

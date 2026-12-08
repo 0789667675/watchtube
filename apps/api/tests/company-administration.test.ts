@@ -4,6 +4,7 @@ import {
   hasPermission,
   BASE_ADMIN_PERMISSIONS,
   OWNER_ONLY_PERMISSIONS,
+  sanitizeAdminPermissions,
 } from '../src/security/permissions';
 import { sanitizeAuditMetadata } from '../src/services/audit.service';
 import { hashToken } from '../src/services/adminManagement.service';
@@ -29,6 +30,7 @@ describe('Company Administration & Security Architecture', () => {
       const admin = {
         role: 'ADMIN',
         status: 'GOOD_STANDING',
+        positionStatus: 'OCCUPIED',
         permissions: [],
       };
 
@@ -37,10 +39,23 @@ describe('Company Administration & Security Architecture', () => {
       }
     });
 
+    it('ADMIN without an occupied position receives no administrative authority', () => {
+      const unpositionedAdmin = {
+        role: 'ADMIN',
+        status: 'GOOD_STANDING',
+        permissions: [],
+      };
+
+      for (const perm of BASE_ADMIN_PERMISSIONS) {
+        assert.equal(hasPermission(unpositionedAdmin, perm), false);
+      }
+    });
+
     it('ADMIN is strictly forbidden from all OWNER_ONLY_PERMISSIONS', () => {
       const adminWithWildcard = {
         role: 'ADMIN',
         status: 'GOOD_STANDING',
+        positionStatus: 'OCCUPIED',
         permissions: ['*'], // Even with a wildcard, owner-only permissions must fail closed
       };
 
@@ -53,28 +68,31 @@ describe('Company Administration & Security Architecture', () => {
       }
     });
 
-    it('ADMIN receives individually assigned additional permissions', () => {
+    it('ADMIN receives individually assigned non-financial permissions', () => {
       const admin = {
         role: 'ADMIN',
         status: 'GOOD_STANDING',
+        positionStatus: 'OCCUPIED',
         permissions: ['monetization.view', 'subscriptions.view', 'finance.creator_support_view'],
       };
 
       assert.equal(hasPermission(admin, 'monetization.view'), true);
       assert.equal(hasPermission(admin, 'subscriptions.view'), true);
-      assert.equal(hasPermission(admin, 'finance.creator_support_view'), true);
+      assert.equal(hasPermission(admin, 'finance.creator_support_view'), false);
       assert.equal(hasPermission(admin, 'finance.view_company_revenue'), false); // Owner only!
     });
 
-    it('ADMIN supports namespace wildcards for granted operational permissions', () => {
+    it('ADMIN namespace wildcards and unknown permissions are denied', () => {
       const admin = {
         role: 'ADMIN',
         status: 'GOOD_STANDING',
-        permissions: ['community.*'],
+        positionStatus: 'OCCUPIED',
+        permissions: ['*', 'community.*', 'unknown.permission'],
       };
 
-      assert.equal(hasPermission(admin, 'community.moderate_comments'), true);
-      assert.equal(hasPermission(admin, 'community.manage_strikes'), true);
+      assert.equal(hasPermission(admin, 'community.moderate'), true);
+      assert.equal(hasPermission(admin, 'community.manage_strikes'), false);
+      assert.equal(hasPermission(admin, 'unknown.permission'), false);
       assert.equal(hasPermission(admin, 'finance.view_expenses'), false);
     });
 
@@ -82,12 +100,14 @@ describe('Company Administration & Security Architecture', () => {
       const suspendedAdmin = {
         role: 'ADMIN',
         status: 'SUSPENDED',
+        positionStatus: 'OCCUPIED',
         permissions: ['*'],
       };
 
       const restrictedAdmin = {
         role: 'ADMIN',
         status: 'RESTRICTED',
+        positionStatus: 'OCCUPIED',
         permissions: ['*'],
       };
 
@@ -154,6 +174,30 @@ describe('Company Administration & Security Architecture', () => {
       assert.deepEqual(safePermissions, ['creator_support.view', 'monetization.view']);
       assert.equal(safePermissions.includes('admins.manage'), false);
       assert.equal(safePermissions.includes('finance.view_company_revenue'), false);
+    });
+
+    it('Invitation permission sanitizer rejects financial, owner-only, wildcard, and unknown grants', () => {
+      assert.deepEqual(
+        sanitizeAdminPermissions(['monetization.view', 'content.takedown', 'monetization.view']),
+        ['monetization.view', 'content.takedown'],
+      );
+
+      const forbidden = [
+        '*',
+        'finance.creator_support_view',
+        'finance.manage_payouts',
+        'payments.execute',
+        'admins.manage',
+        'security.manage_policies',
+        'unknown.permission',
+      ];
+      for (const permission of forbidden) {
+        assert.throws(
+          () => sanitizeAdminPermissions([permission]),
+          /Unsupported or owner-only ADMIN permissions/,
+          `Expected sanitizer to reject ${permission}`,
+        );
+      }
     });
   });
 

@@ -1,24 +1,83 @@
 import axios from 'axios';
 
-const configuredBaseUrl = (typeof import.meta !== 'undefined' && import.meta.env ? import.meta.env.VITE_API_BASE_URL : undefined)?.trim();
+export interface ApiBaseUrlResolution {
+  baseURL?: string;
+  configurationError?: string;
+}
 
-export const apiClient = axios.create({
-  baseURL: configuredBaseUrl ? configuredBaseUrl.replace(/\/+$/, '') : undefined,
-  withCredentials: true,
-});
+export function resolveApiBaseUrl(value: string | undefined, isProduction: boolean): ApiBaseUrlResolution {
+  const configuredValue = value?.trim();
+  if (!configuredValue) {
+    return isProduction
+      ? { configurationError: 'VITE_API_BASE_URL is required in production and must be an HTTP(S) API origin.' }
+      : {};
+  }
+
+  const urlValue = /^[a-z][a-z\d+.-]*:\/\//i.test(configuredValue)
+    ? configuredValue
+    : `https://${configuredValue}`;
+
+  try {
+    const url = new URL(urlValue);
+    const path = url.pathname.replace(/\/+$/, '');
+    if (
+      !['http:', 'https:'].includes(url.protocol)
+      || !url.hostname
+      || url.username
+      || url.password
+      || url.search
+      || url.hash
+      || !['', '/api/v1'].includes(path)
+    ) {
+      throw new Error();
+    }
+
+    return { baseURL: url.origin };
+  } catch {
+    return {
+      configurationError: 'VITE_API_BASE_URL must be an HTTP(S) API origin, optionally ending in /api/v1.',
+    };
+  }
+}
+
+const configuredBaseUrl = (typeof import.meta !== 'undefined' && import.meta.env
+  ? import.meta.env.VITE_API_BASE_URL
+  : undefined);
+const apiBaseUrlResolution = resolveApiBaseUrl(
+  configuredBaseUrl,
+  typeof import.meta !== 'undefined' && Boolean(import.meta.env?.PROD),
+);
 
 const unauthorizedListeners = new Set<() => void>();
 
-apiClient.interceptors.response.use(undefined, (error: unknown) => {
-  if (
-    axios.isAxiosError(error)
-    && error.response?.status === 401
-    && !/\/auth\/(?:login|register)(?:[?#]|$)/.test(error.config?.url ?? '')
-  ) {
-    unauthorizedListeners.forEach((listener) => listener());
-  }
-  return Promise.reject(error);
-});
+export function createApiClient(resolution: ApiBaseUrlResolution) {
+  const client = axios.create({
+    baseURL: resolution.baseURL,
+    withCredentials: true,
+  });
+
+  client.interceptors.request.use((config) => {
+    if (resolution.configurationError) {
+      return Promise.reject(new Error(resolution.configurationError));
+    }
+    return config;
+  });
+
+  client.interceptors.response.use(undefined, (error: unknown) => {
+    if (
+      axios.isAxiosError(error)
+      && error.response?.status === 401
+      && !/\/auth\/(?:login|register)(?:[?#]|$)/.test(error.config?.url ?? '')
+    ) {
+      unauthorizedListeners.forEach((listener) => listener());
+    }
+    return Promise.reject(error);
+  });
+
+  return client;
+}
+
+export const apiClient = createApiClient(apiBaseUrlResolution);
 
 export function subscribeToUnauthorized(listener: () => void): () => void {
   unauthorizedListeners.add(listener);

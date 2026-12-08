@@ -5,6 +5,7 @@ import {
   FlatList,
   Image,
   Pressable,
+  Share,
   StyleSheet,
   Text,
   View,
@@ -228,6 +229,14 @@ function ShortItem({
     setIsMuted((current) => !current);
   };
 
+  const shareShort = () => {
+    void Share.share({
+      title: video.title,
+      message: video.title,
+      url: `watchtube://watch/${video.id}`,
+    });
+  };
+
   const compactLayout = height < 500;
   const displayHandle = formatChannelHandle(video.channel.handle);
 
@@ -308,12 +317,12 @@ function ShortItem({
 
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel="Comments and Details"
+          accessibilityLabel="Comments"
           onPress={() => router.push({ pathname: '/watch/[id]', params: { id: video.id } })}
           style={styles.actionBtn}
         >
           <Text style={styles.actionIcon}>💬</Text>
-          <Text style={styles.actionLabel}>Details</Text>
+          <Text style={styles.actionLabel}>Comments</Text>
         </Pressable>
 
         <Pressable
@@ -324,6 +333,16 @@ function ShortItem({
         >
           <Text style={styles.actionIcon}>{isMuted ? '🔇' : '🔊'}</Text>
           <Text style={styles.actionLabel}>{isMuted ? 'Muted' : 'Sound'}</Text>
+        </Pressable>
+
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="Share this Short"
+          onPress={shareShort}
+          style={styles.actionBtn}
+        >
+          <Text style={styles.actionIcon}>↗</Text>
+          <Text style={styles.actionLabel}>Share</Text>
         </Pressable>
       </View>
 
@@ -417,7 +436,6 @@ export default function ShortsScreen() {
         <View style={styles.center}>
           <EmptyState
             title="No Shorts yet"
-            message="Short portrait videos published by creators will appear here."
           />
           <Pressable
             accessibilityRole="button"
@@ -520,7 +538,7 @@ const styles = StyleSheet.create({
     backgroundColor: colors.accent,
     paddingHorizontal: 16,
   },
-  retryBtnText: { color: colors.text, fontSize: 14, fontWeight: '700' },
+  retryBtnText: { color: colors.onAccent, fontSize: 14, fontWeight: '700' },
   actionsContainer: {
     position: 'absolute',
     alignItems: 'center',

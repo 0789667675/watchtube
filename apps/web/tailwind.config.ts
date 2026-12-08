@@ -28,6 +28,7 @@ export default {
         divider: 'rgb(var(--wt-divider) / <alpha-value>)',
         text: {
           primary: 'rgb(var(--wt-text-primary) / <alpha-value>)',
+          secondary: 'rgb(var(--wt-text-secondary) / <alpha-value>)',
           muted: 'rgb(var(--wt-text-muted) / <alpha-value>)',
         },
         focus: 'rgb(var(--wt-focus) / <alpha-value>)',

@@ -4,6 +4,7 @@ import { Link, useOutletContext } from 'react-router-dom';
 import { Clock3, Eye, Users } from 'lucide-react';
 import { apiClient, getApiErrorMessage } from '../../api/apiClient';
 import { isStudioAnalytics } from './studioApi';
+import { StudioChannelSelect } from './StudioChannelSelect';
 import type { StudioAnalytics, StudioOutletContext } from './studioApi';
 
 type AnalyticsState = 'loading' | 'ready' | 'no-channel' | 'unavailable';
@@ -25,7 +26,7 @@ function defaultDateRange() {
 export function DashboardPage() {
   const { profile } = useOutletContext<StudioOutletContext>();
   const [initialRange] = useState(defaultDateRange);
-  const [selectedChannelId] = useState(profile.channels[0]?.id ?? '');
+  const [selectedChannelId, setSelectedChannelId] = useState(profile.channels[0]?.id ?? '');
   const [dateFrom, setDateFrom] = useState(initialRange.from);
   const [dateTo, setDateTo] = useState(initialRange.to);
   const [appliedFrom, setAppliedFrom] = useState(initialRange.from);
@@ -112,14 +113,11 @@ export function DashboardPage() {
     );
   }
 
-  const selectedChannel = profile.channels.find((channel) => channel.id === activeChannelId);
-
   return (
     <div className="mx-auto max-w-[1500px] space-y-6">
       <header className="flex flex-wrap items-end justify-between gap-3">
         <div>
           <h1 className="text-2xl font-bold tracking-tight">Channel overview</h1>
-          <p className="mt-1 text-sm text-text-muted">Recorded performance for the selected channel and date range.</p>
         </div>
         <Link to="/studio/content" className="text-sm font-semibold text-brand-dark hover:underline">Manage content</Link>
       </header>
@@ -135,7 +133,17 @@ export function DashboardPage() {
           setRefreshKey((current) => current + 1);
         }}
       >
-        {selectedChannel && <p className="mr-auto text-sm font-semibold">{selectedChannel.name}</p>}
+        <div className="mr-auto">
+          <StudioChannelSelect
+            channels={profile.channels}
+            value={activeChannelId}
+            onChange={(channelId) => {
+              setSelectedChannelId(channelId);
+              setAnalyticsState('loading');
+              setAnalyticsError('');
+            }}
+          />
+        </div>
         <label className="text-sm font-medium">
           From
           <input

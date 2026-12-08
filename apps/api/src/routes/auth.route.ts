@@ -51,7 +51,10 @@ export function createAuthRouter(options: AuthRouterOptions = {}): express.Route
     try {
       const { email, password } = registerSchema.parse(req.body);
 
-      const existing = await dbClient.user.findUnique({ where: { email } });
+      const existing = await dbClient.user.findUnique({
+        where: { email },
+        select: { id: true },
+      });
       if (existing) {
         res.status(400).json({ error: 'Email in use' });
         return;
@@ -59,7 +62,8 @@ export function createAuthRouter(options: AuthRouterOptions = {}): express.Route
 
       const passwordHash = await bcrypt.hash(password, 10);
       const user = await dbClient.user.create({
-        data: { email, passwordHash, status: 'GOOD_STANDING' }
+        data: { email, passwordHash, status: 'GOOD_STANDING' },
+        select: { id: true, email: true },
       });
 
       res.status(201).json({ id: user.id, email: user.email });
@@ -86,11 +90,27 @@ export function createAuthRouter(options: AuthRouterOptions = {}): express.Route
         res.status(429).json({ error: 'Too many sign-in attempts. Try again later.' });
         return;
       }
-      const user = await dbClient.user.findUnique({ where: { email } });
+      const user = await dbClient.user.findUnique({
+        where: { email },
+        select: {
+          id: true,
+          email: true,
+          passwordHash: true,
+          role: true,
+          status: true,
+        },
+      });
 
       if (!user || !(await bcrypt.compare(password, user.passwordHash))) {
         const retryAfterFailure = loginThrottle.recordFailure(address, email);
         if (retryAfterFailure > 0) res.setHeader('Retry-After', String(retryAfterFailure));
+        res.status(401).json({ error: 'Invalid credentials' });
+        return;
+      }
+
+      // The Founder account is isolated to the dedicated private Founder authentication endpoint.
+      if (user.role === 'SUPER_ADMIN') {
+        loginThrottle.recordFailure(address, email);
         res.status(401).json({ error: 'Invalid credentials' });
         return;
       }
@@ -101,24 +121,28 @@ export function createAuthRouter(options: AuthRouterOptions = {}): express.Route
         return;
       }
 
+      if (typeof dbClient.authSession?.create !== 'function') {
+        console.error('[API] Sign-in unavailable: persistent session storage is not available.');
+        res.status(503).json({ error: 'Sign-in is temporarily unavailable.' });
+        return;
+      }
+
       const sessionId = randomUUID();
       const sessionToken = randomBytes(32).toString('base64url');
       const expiresAt = new Date(now().getTime() + 7 * 24 * 60 * 60 * 1000);
-      if (dbClient.authSession?.create) {
-        await dbClient.authSession.create({
-          data: {
-            id: sessionId,
-            userId: user.id,
-            tokenHash: createHash('sha256').update(sessionToken).digest('hex'),
-            ipHash: createHash('sha256').update(address).digest('hex'),
-            userAgent: String(req.headers['user-agent'] ?? '').slice(0, 500) || null,
-            expiresAt,
-          },
-        });
-      }
+      await dbClient.authSession.create({
+        data: {
+          id: sessionId,
+          userId: user.id,
+          tokenHash: createHash('sha256').update(sessionToken).digest('hex'),
+          ipHash: createHash('sha256').update(address).digest('hex'),
+          userAgent: String(req.headers['user-agent'] ?? '').slice(0, 500) || null,
+          expiresAt,
+        },
+      });
       loginThrottle.recordSuccess(address, email);
       const token = jwt.sign(
-        { id: user.id, sid: dbClient.authSession?.create ? sessionId : undefined },
+        { id: user.id, sid: sessionId },
         JWT_SECRET,
         { expiresIn: '7d' },
       );
@@ -149,25 +173,45 @@ export function createAuthRouter(options: AuthRouterOptions = {}): express.Route
     const token = req.cookies?.token || (typeof req.headers.authorization === 'string'
       ? req.headers.authorization.split(' ')[1]
       : undefined);
-    if (token) {
-      try {
-        const decoded = jwt.verify(token, JWT_SECRET);
-        if (typeof decoded !== 'string' && typeof decoded.sid === 'string' && dbClient.authSession?.updateMany) {
-          await dbClient.authSession.updateMany({
-            where: { id: decoded.sid, revokedAt: null },
-            data: { revokedAt: now() },
-          });
-        }
-      } catch {
-        // Invalid tokens are already logged out.
-      }
-    }
-    res.clearCookie('token', {
+    const clearSessionCookie = () => res.clearCookie('token', {
       httpOnly: true,
       secure: process.env.NODE_ENV === 'production',
       sameSite: process.env.NODE_ENV === 'production' ? 'none' : 'lax',
       path: '/',
     });
+
+    if (token) {
+      let decoded: string | jwt.JwtPayload | undefined;
+      try {
+        decoded = jwt.verify(token, JWT_SECRET);
+      } catch {
+        decoded = undefined;
+      }
+
+      if (decoded && typeof decoded !== 'string' && typeof decoded.sid === 'string') {
+        if (typeof dbClient.authSession?.updateMany !== 'function') {
+          console.error('[API] Sign-out unavailable: persistent session storage is not available.');
+          clearSessionCookie();
+          res.status(503).json({ error: 'Sign-out is temporarily unavailable.' });
+          return;
+        }
+        try {
+          await dbClient.authSession.updateMany({
+            where: { id: decoded.sid, revokedAt: null },
+            data: { revokedAt: now() },
+          });
+        } catch (error) {
+          clearSessionCookie();
+          sendDatabaseErrorResponse(
+            res,
+            error,
+            'Sign-out is temporarily unavailable because the session could not be revoked.',
+          );
+          return;
+        }
+      }
+    }
+    clearSessionCookie();
     res.status(200).json({ success: true });
   });
 
@@ -338,21 +382,27 @@ export function createAuthRouter(options: AuthRouterOptions = {}): express.Route
         return;
       }
 
+      if (typeof dbClient.authSession?.updateMany !== 'function') {
+        console.error('[API] Password reset unavailable: persistent session storage is not available.');
+        res.status(503).json({ error: 'Password reset is temporarily unavailable.' });
+        return;
+      }
+
       const passwordHash = await bcrypt.hash(parsed.data.password, 10);
-      await dbClient.user.update({
-        where: { id: reset.userId },
-        data: { passwordHash },
-      });
-      await dbClient.passwordResetToken.updateMany({
-        where: { userId: reset.userId, usedAt: null },
-        data: { usedAt: now() },
-      });
-      if (dbClient.authSession?.updateMany) {
-        await dbClient.authSession.updateMany({
+      await dbClient.$transaction(async (transaction: any) => {
+        await transaction.user.update({
+          where: { id: reset.userId },
+          data: { passwordHash },
+        });
+        await transaction.passwordResetToken.updateMany({
+          where: { userId: reset.userId, usedAt: null },
+          data: { usedAt: now() },
+        });
+        await transaction.authSession.updateMany({
           where: { userId: reset.userId, revokedAt: null },
           data: { revokedAt: now() },
         });
-      }
+      });
       await recordAuditEvent({
         actorId: reset.user.id,
         actorRole: reset.user.role,
@@ -449,7 +499,8 @@ export function createAuthRouter(options: AuthRouterOptions = {}): express.Route
   router.get('/sessions', authMiddleware, async (req: AuthRequest, res: Response) => {
     try {
       if (!dbClient.authSession?.findMany) {
-        res.status(200).json({ sessions: [] });
+        console.error('[API] Session listing unavailable: persistent session storage is not available.');
+        res.status(503).json({ error: 'Session information is temporarily unavailable.' });
         return;
       }
       const sessions = await dbClient.authSession.findMany({
@@ -486,7 +537,8 @@ export function createAuthRouter(options: AuthRouterOptions = {}): express.Route
     }
     try {
       if (!dbClient.authSession?.updateMany) {
-        res.status(404).json({ error: 'Session not found.' });
+        console.error('[API] Session revocation unavailable: persistent session storage is not available.');
+        res.status(503).json({ error: 'The session could not be revoked.' });
         return;
       }
       const result = await dbClient.authSession.updateMany({
@@ -523,17 +575,23 @@ export function createAuthRouter(options: AuthRouterOptions = {}): express.Route
         res.status(401).json({ error: 'Current password is incorrect.' });
         return;
       }
+      if (typeof dbClient.authSession?.updateMany !== 'function') {
+        console.error('[API] Password change unavailable: persistent session storage is not available.');
+        res.status(503).json({ error: 'Password change is temporarily unavailable.' });
+        return;
+      }
+
       const passwordHash = await bcrypt.hash(parsed.data.newPassword, 10);
-      await dbClient.user.update({
-        where: { id: user.id },
-        data: { passwordHash },
-      });
-      if (dbClient.authSession?.updateMany) {
-        await dbClient.authSession.updateMany({
+      await dbClient.$transaction(async (transaction: any) => {
+        await transaction.user.update({
+          where: { id: user.id },
+          data: { passwordHash },
+        });
+        await transaction.authSession.updateMany({
           where: { userId: user.id, revokedAt: null },
           data: { revokedAt: now() },
         });
-      }
+      });
       res.status(200).json({ success: true, message: 'Password changed. Sign in again on all devices.' });
     } catch (error) {
       sendDatabaseErrorResponse(res, error, 'Password change is temporarily unavailable.');

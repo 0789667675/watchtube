@@ -21,7 +21,7 @@ async function withVite(run) {
   }
 }
 
-test('FounderPortal renders all 13 required executive and founder-exclusive sections for SUPER_ADMIN', async () => {
+test('FounderPortal renders all 16 required executive and founder-exclusive sections for SUPER_ADMIN', async () => {
   await withVite(async (vite) => {
     const { FounderPortal } = await vite.ssrLoadModule('/src/pages/admin/FounderPortal.tsx');
     const { AuthContext } = await vite.ssrLoadModule('/src/auth/authContext.ts');
@@ -64,20 +64,24 @@ test('FounderPortal renders all 13 required executive and founder-exclusive sect
     assert.match(html, /WatchTube Founder &amp; Executive Portal/);
     assert.match(html, /SUPER_ADMIN \(Founder &amp; CEO\)/);
 
-    // Verify all 13 sections are present
-    assert.match(html, /1\. Executive Overview/);
-    assert.match(html, /2\. Platform Operations/);
-    assert.match(html, /3\. Support Oversight/);
-    assert.match(html, /4\. Staff Management/);
-    assert.match(html, /5\. Staff Workload/);
-    assert.match(html, /6\. Financial Overview/);
-    assert.match(html, /7\. Provider Settlements/);
-    assert.match(html, /8\. Creator Finances/);
-    assert.match(html, /9\. Payments &amp; Withdrawals/);
-    assert.match(html, /10\. Security Monitoring/);
-    assert.match(html, /11\. System Health/);
-    assert.match(html, /12\. Escalations &amp; Approvals/);
-    assert.match(html, /13\. Audit History/);
+    // Verify all sections are present with product-facing labels
+    assert.match(html, /Executive Overview/);
+    assert.match(html, /Platform Operations/);
+    assert.match(html, /Support Oversight/);
+    assert.match(html, /Staff Management/);
+    assert.match(html, /Staff Workload/);
+    assert.match(html, /Financial Overview/);
+    assert.match(html, /Provider Settlements/);
+    assert.match(html, /Creator Finances/);
+    assert.match(html, /Payments &amp; Withdrawals/);
+    assert.match(html, /Security Monitoring/);
+    assert.match(html, /System Health/);
+    assert.match(html, /Escalations &amp; Approvals/);
+    assert.match(html, /Audit History/);
+    assert.match(html, /Moderator Management/);
+    assert.match(html, /WTP Oversight/);
+    assert.match(html, /Account Security/);
+    assert.doesNotMatch(html, /\b\d{1,2}\. (Executive Overview|Platform Operations|Account Security)/);
   });
 });
 
@@ -126,16 +130,22 @@ test('PartnerAdminPortal renders all 9 required operational sections for partner
     assert.match(html, /WatchTube Partner Operations Portal/);
     assert.match(html, /ADMIN \(Position #1\)/);
 
-    // Verify all 9 sections are present
-    assert.match(html, /1\. Operational Overview/);
-    assert.match(html, /2\. Creator Support Operations/);
-    assert.match(html, /3\. WTP Application Reviews/);
-    assert.match(html, /4\. Community &amp; Content Operations/);
-    assert.match(html, /5\. My Assigned Tasks/);
-    assert.match(html, /6\. Escalations to Founder/);
-    assert.match(html, /7\. Operational Notifications/);
-    assert.match(html, /8\. My Activity History/);
-    assert.match(html, /9\. My Account &amp; Security/);
+    // Verify all 9 sections are present with product-facing labels
+    assert.match(html, /Operational Overview/);
+    assert.match(html, /Creator Support Operations/);
+    assert.match(html, /WTP Application Reviews/);
+    assert.match(html, /Community &amp; Content Operations/);
+    assert.match(html, /My Assigned Tasks/);
+    assert.match(html, /Escalations to Founder/);
+    assert.match(html, /Operational Notifications/);
+    assert.match(html, /My Activity History/);
+    assert.match(html, /My Account &amp; Security/);
+    assert.doesNotMatch(html, /\b\d{1,2}\. (Operational Overview|Community &amp; Content Operations|My Account &amp; Security)/);
+
+    // Shared navigation and safe queue loading state
+    assert.match(html, /Home/);
+    assert.match(html, /Sign out/);
+    assert.match(html, /Loading current queue totals/);
 
     // CRITICAL SECURITY INVARIANT: Non-owner portal MUST NOT show financial tabs or payment controls
     assert.doesNotMatch(html, /Provider Settlements/);
@@ -189,6 +199,8 @@ test('ModeratorPortal renders the active assignment and scoped report queue', as
     assert.match(html, /WatchTube Moderator Portal/);
     assert.match(html, /Community report review/);
     assert.match(html, /Reports assigned to you/);
+    assert.match(html, /Home/);
+    assert.match(html, /Sign out/);
     assert.doesNotMatch(html, /Operational Workforce Staging Note/);
     assert.doesNotMatch(html, /Assigned Basic Inquiries/);
   });
@@ -204,7 +216,7 @@ test('Founder portal exposes moderator lifecycle separately from the fixed ADMIN
     'utf8',
   );
   assert.match(founderSource, /ModeratorManagement/);
-  assert.match(founderSource, /14\. Moderator Management/);
+  assert.match(founderSource, /Moderator Management/);
   assert.match(managerSource, /\/management\/moderators\/invitations/);
   assert.match(managerSource, /\/workload/);
   assert.match(managerSource, /\/permissions/);
