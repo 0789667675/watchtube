@@ -13,6 +13,7 @@
     --wt-border: 220 229 240;
     --wt-divider: var(--wt-border);
     --wt-text-primary: 22 36 58;
+    --wt-text-secondary: 51 65 85;
     --wt-text-muted: 100 116 139;
     --wt-brand-primary: 22 119 232;
     --wt-brand-cyan: 33 182 230;
@@ -33,13 +34,14 @@
   :root.dark {
     color-scheme: dark;
     --wt-canvas: 0 0 0;
-    --wt-surface: 10 16 25;
-    --wt-surface-subtle: 20 30 43;
-    --wt-surface-raised: 24 36 51;
-    --wt-surface-hover: 31 45 63;
-    --wt-border: 38 52 72;
-    --wt-text-primary: 243 247 252;
-    --wt-text-muted: 168 182 200;
+    --wt-surface: 10 10 12;
+    --wt-surface-subtle: 20 20 24;
+    --wt-surface-raised: 27 27 31;
+    --wt-surface-hover: 36 36 41;
+    --wt-border: 52 52 59;
+    --wt-text-primary: 244 246 250;
+    --wt-text-secondary: 199 206 216;
+    --wt-text-muted: 158 168 182;
     --wt-brand-text: 56 201 245;
     --wt-brand-action-hover: 11 95 175;
     --wt-focus: 56 201 245;
